@@ -51,10 +51,14 @@ class StoryPlayer {
   void recordCheckpoint(const std::string& title);
 
   void rebuildLayout(const dsn_device_info& dev);
+  void invalidateWrapCache();
   void draw(const dsn_device_info& dev);
   void drawTopBar(const dsn_device_info& dev, int barH) const;
-  void drawNativeWrappedText(int x, int y, int w, const std::string& text,
-                             int font, int flags) const;
+  void drawChoicePill(const dsn_device_info& dev, size_t idx, int cy,
+                      bool isSelected, bool isPressed);
+  void flashChoiceActivation(const dsn_device_info& dev, size_t idx);
+  void updateChoiceHighlight(const dsn_device_info& dev, int oldIdx, int newIdx);
+  int measureNativeWord(const std::string& word) const;
   void wrapNativeText(const std::string& text, int maxWidth,
                       std::vector<std::vector<eenk::StyledRun>>& outLines) const;
 
@@ -87,8 +91,17 @@ class StoryPlayer {
   MediaRenderer _media;
 
   std::deque<eenk::Paragraph> _history;
+  // Parallel per-paragraph wrap cache (1:1 with _history) so rebuildLayout()
+  // only wraps newly added paragraphs instead of re-wrapping the whole history.
+  std::deque<std::vector<std::vector<eenk::StyledRun>>> _wrappedHistory;
+  int _wrapCacheWidth = 0;
+  // Lazy single-char width cache for native DSN_FONT_BODY ASCII 0x20..0x7F.
+  mutable int16_t _nativeCharW[96] = {};
+  mutable bool _nativeCharCacheInit = false;
+
   std::vector<eenk::ChoiceInfo> _choices;
   bool _storyEnded = false;
+  bool _needsSave = false;
   std::string _errorMsg;
 
   // Laid-out visual representation for the current screen width
@@ -106,9 +119,10 @@ class StoryPlayer {
   uint32_t _turnCount = 0;
   eenk::PageHistory _pageHistory;
 
-  // Hit-testing rects from the last draw()
+  // Hit-testing rects & unclipped Y positions from the last draw()
   struct RectHit { int x, y, w, h; };
   std::vector<RectHit> _choiceHitRects;
+  std::vector<int> _choiceDrawY;
   RectHit _menuBtnRect{0, 0, 0, 0};
 };
 

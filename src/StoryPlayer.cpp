@@ -129,8 +129,10 @@ bool StoryPlayer::loadStory(const std::string& storyBinPath) {
     if (_saveStore.takeMainProgress(snap, savedHistory) &&
         _runner.loadSnapshot(snap.data(), snap.size())) {
       _history.clear();
+      invalidateWrapCache();
       for (auto& p : savedHistory) {
         _history.push_back(std::move(p));
+        _wrappedHistory.emplace_back();
       }
       _runner.collectChoices(_choices);
       _storyEnded = _choices.empty();
@@ -161,8 +163,14 @@ bool StoryPlayer::loadStory(const std::string& storyBinPath) {
   return true;
 }
 
+void StoryPlayer::invalidateWrapCache() {
+  _wrappedHistory.clear();
+  _wrapCacheWidth = 0;
+}
+
 void StoryPlayer::startFresh() {
   _history.clear();
+  invalidateWrapCache();
   _choices.clear();
   _storyEnded = false;
   _scrollY = 0;
@@ -171,7 +179,7 @@ void StoryPlayer::startFresh() {
 
   _runner.createFreshRunner(dsn_random());
   applyTurn(/*markPreviousOld=*/false);
-  saveProgress();
+  _needsSave = true;
 }
 
 void StoryPlayer::recordCheckpoint(const std::string& title) {
@@ -206,9 +214,11 @@ void StoryPlayer::applyTurn(bool markPreviousOld) {
     for (const auto& r : p.runs) newChars += r.text.size();
     p.isOld = false;
     _history.push_back(std::move(p));
+    _wrappedHistory.emplace_back();
   }
   while (_history.size() > kMaxHistoryParagraphs) {
     _history.pop_front();
+    if (!_wrappedHistory.empty()) _wrappedHistory.pop_front();
   }
 
   _choices = std::move(turn.choices);
@@ -241,18 +251,50 @@ void StoryPlayer::saveProgress() {
                 static_cast<unsigned>(dc.fsReadCalls), static_cast<unsigned>(dc.fsReadBytes));
 }
 
+int StoryPlayer::measureNativeWord(const std::string& word) const {
+  if (word.empty()) return 0;
+  if (!_nativeCharCacheInit) {
+    for (int i = 0; i < 96; ++i) _nativeCharW[i] = -1;
+    _nativeCharCacheInit = true;
+  }
+
+  // GfxRenderer::getTextWidth() is strictly additive per glyph (no kerning),
+  // so caching single printable ASCII character widths eliminates almost all
+  // VM->host dsn_measure_text() syscalls after the first few sentences.
+  int total = 0;
+  for (unsigned char c : word) {
+    if (c < 0x20 || c >= 0x7F) {
+      return measureNativeWidth(word, DSN_FONT_BODY, 0);
+    }
+    int16_t& cached = _nativeCharW[c - 0x20];
+    if (cached < 0) {
+      char s[2] = {static_cast<char>(c), '\0'};
+      unsigned packed = dsn_measure_text(s, 1, DSN_FONT_BODY, 0);
+      PerfLog::counters().measureCalls++;
+      PerfLog::counters().measureBytes++;
+      cached = static_cast<int16_t>(packed >> 16);
+    }
+    total += cached;
+  }
+  return total;
+}
+
 void StoryPlayer::wrapNativeText(const std::string& text, int maxWidth,
                                  std::vector<std::vector<eenk::StyledRun>>& outLines) const {
   outLines.clear();
   if (text.empty() || maxWidth <= 0) return;
 
+  const int spaceW = measureNativeWord(" ");
   std::string cur;
+  int curW = 0;
   size_t i = 0;
+
   while (i < text.size()) {
     if (text[i] == '\n') {
       if (!cur.empty()) {
         outLines.push_back({eenk::StyledRun(cur, eenk::TextStyle::Regular)});
         cur.clear();
+        curW = 0;
       }
       ++i;
       continue;
@@ -261,13 +303,20 @@ void StoryPlayer::wrapNativeText(const std::string& text, int maxWidth,
     size_t j = i;
     while (j < text.size() && text[j] != ' ' && text[j] != '\t' && text[j] != '\n') ++j;
     if (j == i) continue;
+
     std::string word = text.substr(i, j - i);
-    std::string candidate = cur.empty() ? word : (cur + " " + word);
-    if (!cur.empty() && measureNativeWidth(candidate, DSN_FONT_BODY, 0) > maxWidth) {
+    const int wordW = measureNativeWord(word);
+    if (!cur.empty() && curW + spaceW + wordW > maxWidth) {
       outLines.push_back({eenk::StyledRun(cur, eenk::TextStyle::Regular)});
       cur = std::move(word);
+      curW = wordW;
+    } else if (cur.empty()) {
+      cur = std::move(word);
+      curW = wordW;
     } else {
-      cur = std::move(candidate);
+      cur.push_back(' ');
+      cur += word;
+      curW += spaceW + wordW;
     }
     i = j;
   }
@@ -289,10 +338,17 @@ void StoryPlayer::rebuildLayout(const dsn_device_info& dev) {
   const int lh = narrativeLineHeight();
   const int paraGap = lh / 2;
 
+  if (_wrapCacheWidth != contentW || _wrappedHistory.size() != _history.size()) {
+    _wrappedHistory.assign(_history.size(), {});
+    _wrapCacheWidth = contentW;
+  }
+
   bool sawOld = false;
   bool insertedSep = false;
+  size_t newlyWrapped = 0;
 
-  for (const auto& para : _history) {
+  for (size_t pi = 0; pi < _history.size(); ++pi) {
+    const auto& para = _history[pi];
     if (para.isOld) {
       sawOld = true;
     } else if (sawOld && !insertedSep) {
@@ -318,19 +374,22 @@ void StoryPlayer::rebuildLayout(const dsn_device_info& dev) {
       continue;
     }
 
-    std::vector<std::vector<eenk::StyledRun>> wrapped;
-    if (_font.isLoaded()) {
-      _font.wrapRuns(para.runs, contentW, wrapped);
-    } else {
-      wrapNativeText(para.plainText(), contentW, wrapped);
+    auto& cachedLines = _wrappedHistory[pi];
+    if (cachedLines.empty() && !para.runs.empty()) {
+      if (_font.isLoaded()) {
+        _font.wrapRuns(para.runs, contentW, cachedLines);
+      } else {
+        wrapNativeText(para.plainText(), contentW, cachedLines);
+      }
+      ++newlyWrapped;
     }
 
-    for (size_t li = 0; li < wrapped.size(); ++li) {
+    for (size_t li = 0; li < cachedLines.size(); ++li) {
       VisualLine vl;
-      vl.runs = std::move(wrapped[li]);
+      vl.runs = cachedLines[li];
       vl.isOld = para.isOld;
       vl.drawHeight = lh;
-      vl.totalHeight = lh + (li + 1 == wrapped.size() ? paraGap : 0);
+      vl.totalHeight = lh + (li + 1 == cachedLines.size() ? paraGap : 0);
       _lines.push_back(std::move(vl));
     }
   }
@@ -374,9 +433,10 @@ void StoryPlayer::rebuildLayout(const dsn_device_info& dev) {
 
   const uint32_t dt = PerfLog::nowSec() - t0;
   const PerfCounters dc = PerfLog::snapshot() - c0;
-  PerfLog::logf("LAYOUT dt=%us font=%s hist_paras=%u hist_chars=%u lines=%u choices=%u measure=%u(%uB) totalH=%d heap=%u/%uKB",
+  PerfLog::logf("LAYOUT dt=%us font=%s wrapped=%u/%u hist_chars=%u lines=%u choices=%u measure=%u(%uB) totalH=%d heap=%u/%uKB",
                 static_cast<unsigned>(dt),
                 _font.isLoaded() ? _font.loadedName().c_str() : "native",
+                static_cast<unsigned>(newlyWrapped),
                 static_cast<unsigned>(_history.size()),
                 static_cast<unsigned>(countHistoryChars(_history)),
                 static_cast<unsigned>(_lines.size()),
@@ -417,6 +477,105 @@ void StoryPlayer::drawTopBar(const dsn_device_info& dev, int barH) const {
   dsn_line(kMarginX, barY + barH, w - kMarginX, barY + barH, 1, DSN_LIGHT_GRAY);
 }
 
+void StoryPlayer::drawChoicePill(const dsn_device_info& dev, size_t idx, int cy,
+                                 bool isSelected, bool isPressed) {
+  if (idx >= _choiceLayouts.size()) return;
+  const int contentW = static_cast<int>(dev.width) - kMarginX * 2;
+  const int lh = narrativeLineHeight();
+  const ChoiceLayout& cl = _choiceLayouts[idx];
+
+  // Clear the pill rectangle first so in-place repaints leave zero stale ink.
+  dsn_fill(kMarginX, cy, contentW, cl.height, DSN_WHITE);
+
+  // Visual states:
+  //   - Activated/pressed on an unselected pill -> solid black fill (instant tap highlight)
+  //   - Activated/pressed on an already-selected pill -> inverted thick-border flash
+  //   - Normal selected -> solid black fill, white text
+  //   - Normal unselected -> 1px black outline, black text
+  const bool filledBlack = isPressed ? !isSelected : isSelected;
+  if (filledBlack) {
+    dsn_fill_round(kMarginX, cy, contentW, cl.height, DSN_BLACK, 8, DSN_CORNERS_ALL);
+  } else {
+    const int strokeW = isPressed ? 3 : 1;
+    dsn_stroke(kMarginX, cy, contentW, cl.height, DSN_BLACK, strokeW, 8, DSN_CORNERS_ALL);
+  }
+
+  const int textColor = filledBlack ? DSN_WHITE : DSN_BLACK;
+  const int textFlags = filledBlack ? DSN_TEXT_INVERTED : 0;
+  int ly = cy + kChoicePadY;
+  for (const auto& lineRuns : cl.lines) {
+    if (_font.isLoaded()) {
+      _font.drawRuns(kMarginX + kChoicePadX, ly, contentW - kChoicePadX * 2, lineRuns, textColor);
+    } else {
+      std::string plain;
+      for (const auto& r : lineRuns) plain += r.text;
+      drawTextClamped(kMarginX + kChoicePadX, ly, contentW - kChoicePadX * 2, lh,
+                      plain, DSN_FONT_BODY, DSN_ALIGN_LEFT, textFlags);
+    }
+    ly += lh;
+  }
+}
+
+void StoryPlayer::flashChoiceActivation(const dsn_device_info& dev, size_t idx) {
+  if (idx >= _choiceLayouts.size() || idx >= _choiceDrawY.size()) return;
+  const int vpTop = viewportTop();
+  const int vpBot = viewportBottom(dev);
+  const int vpH = std::max(1, vpBot - vpTop);
+  const int w = dev.width;
+
+  dsn_set_clip(0, vpTop, w, vpH);
+
+  // If the user tapped a different choice than the currently highlighted one,
+  // clear the old highlight first so the new choice snaps cleanly under their finger.
+  const int prev = _selectedChoice;
+  if (prev >= 0 && static_cast<size_t>(prev) != idx &&
+      static_cast<size_t>(prev) < _choiceDrawY.size() &&
+      _choiceHitRects[static_cast<size_t>(prev)].h > 0) {
+    drawChoicePill(dev, static_cast<size_t>(prev), _choiceDrawY[static_cast<size_t>(prev)],
+                   /*isSelected=*/false, /*isPressed=*/false);
+  }
+
+  if (_choiceHitRects[idx].h > 0) {
+    const bool wasSelected = (prev >= 0 && static_cast<size_t>(prev) == idx);
+    drawChoicePill(dev, idx, _choiceDrawY[idx], wasSelected, /*isPressed=*/true);
+  }
+
+  dsn_set_clip(0, 0, -1, -1);
+  dsn_refresh();
+}
+
+void StoryPlayer::updateChoiceHighlight(const dsn_device_info& dev, int oldIdx, int newIdx) {
+  if (oldIdx == newIdx) return;
+  const int vpTop = viewportTop();
+  const int vpBot = viewportBottom(dev);
+  const int vpH = std::max(1, vpBot - vpTop);
+  const int w = dev.width;
+  const int smallH = dsn_line_height(DSN_FONT_SMALL);
+  const int contentW = w - kMarginX * 2;
+
+  dsn_set_clip(0, vpTop, w, vpH);
+  if (oldIdx >= 0 && static_cast<size_t>(oldIdx) < _choiceDrawY.size() &&
+      _choiceHitRects[static_cast<size_t>(oldIdx)].h > 0) {
+    drawChoicePill(dev, static_cast<size_t>(oldIdx), _choiceDrawY[static_cast<size_t>(oldIdx)],
+                   false, false);
+  }
+  if (newIdx >= 0 && static_cast<size_t>(newIdx) < _choiceDrawY.size() &&
+      _choiceHitRects[static_cast<size_t>(newIdx)].h > 0) {
+    drawChoicePill(dev, static_cast<size_t>(newIdx), _choiceDrawY[static_cast<size_t>(newIdx)],
+                   true, false);
+  }
+  dsn_set_clip(0, 0, -1, -1);
+
+  // Update footer counter in place as well.
+  const int footerY = static_cast<int>(dev.height) - static_cast<int>(dev.hint_height) - smallH - 8;
+  dsn_fill(kMarginX, footerY, contentW, smallH, DSN_WHITE);
+  char foot[64];
+  std::snprintf(foot, sizeof(foot), "Choice %d / %u", newIdx + 1,
+                static_cast<unsigned>(_choices.size()));
+  drawTextClamped(kMarginX, footerY, contentW, smallH, foot, DSN_FONT_SMALL, DSN_ALIGN_CENTER, 0);
+  dsn_refresh();
+}
+
 void StoryPlayer::draw(const dsn_device_info& dev) {
   const uint32_t t0 = PerfLog::nowSec();
   const PerfCounters c0 = PerfLog::snapshot();
@@ -437,6 +596,7 @@ void StoryPlayer::draw(const dsn_device_info& dev) {
 
   _menuBtnRect = {w - kMarginX - 52, 0, 52 + kMarginX, 8 + barH};
   _choiceHitRects.assign(_choiceLayouts.size(), {0, 0, 0, 0});
+  _choiceDrawY.assign(_choiceLayouts.size(), 0);
 
   dsn_set_clip(0, 0, -1, -1);
   dsn_clear();
@@ -476,27 +636,9 @@ void StoryPlayer::draw(const dsn_device_info& dev) {
   for (size_t i = 0; i < _choiceLayouts.size(); ++i) {
     const ChoiceLayout& cl = _choiceLayouts[i];
     const bool isSel = (static_cast<int>(i) == _selectedChoice);
+    _choiceDrawY[i] = cy;
     if (cy + cl.height > vpTop && cy < vpBot) {
-      if (isSel) {
-        dsn_fill_round(kMarginX, cy, contentW, cl.height, DSN_BLACK, 8, DSN_CORNERS_ALL);
-      } else {
-        dsn_stroke(kMarginX, cy, contentW, cl.height, DSN_BLACK, 1, 8, DSN_CORNERS_ALL);
-      }
-
-      const int textColor = isSel ? DSN_WHITE : DSN_BLACK;
-      const int textFlags = isSel ? DSN_TEXT_INVERTED : 0;
-      int ly = cy + kChoicePadY;
-      for (const auto& lineRuns : cl.lines) {
-        if (_font.isLoaded()) {
-          _font.drawRuns(kMarginX + kChoicePadX, ly, contentW - kChoicePadX * 2, lineRuns, textColor);
-        } else {
-          std::string plain;
-          for (const auto& r : lineRuns) plain += r.text;
-          drawTextClamped(kMarginX + kChoicePadX, ly, contentW - kChoicePadX * 2, lh,
-                          plain, DSN_FONT_BODY, DSN_ALIGN_LEFT, textFlags);
-        }
-        ly += lh;
-      }
+      drawChoicePill(dev, i, cy, isSel, /*isPressed=*/false);
 
       // Record clipped hit rectangle for touch selection
       const int hitTop = std::max(vpTop, cy);
@@ -611,17 +753,25 @@ void StoryPlayer::selectChoice(const dsn_device_info& dev, size_t idx) {
   PerfLog::logf("CHOOSE idx=%u text='%.40s'", static_cast<unsigned>(idx),
                 _choices[idx].rawText.c_str());
 
+  // 1. Immediate visual acknowledgment before stepping Ink / laying out.
+  flashChoiceActivation(dev, idx);
+
   eenk::ChooseResult res = _runner.choose(idx);
   if (!res.ok) return;
   if (res.hasCheckpointTag) {
     recordCheckpoint(res.checkpointTitle);
   }
 
+  // 2. Advance story, incrementally lay out new paragraphs, and push frame to e-ink FIRST.
   applyTurn(/*markPreviousOld=*/true);
-  saveProgress();
   rebuildLayout(dev);
   scrollToLatestTurn(dev);
+  draw(dev);
+
+  // 3. Persist ENK3 save silently after the new turn is already visible on screen.
+  saveProgress();
   PerfLog::logf("CHOOSE_DONE dt=%us", static_cast<unsigned>(PerfLog::nowSec() - t0));
+  PerfLog::flush();
 }
 
 bool StoryPlayer::runCheckpointPicker(const dsn_device_info& dev) {
@@ -701,7 +851,11 @@ bool StoryPlayer::runCheckpointPicker(const dsn_device_info& dev) {
       if (_saveStore.loadCheckpointAndPrune(items[static_cast<size_t>(pick)].first, _fsOps, snap, hist) &&
           _runner.loadSnapshot(snap.data(), snap.size())) {
         _history.clear();
-        for (auto& p : hist) _history.push_back(std::move(p));
+        invalidateWrapCache();
+        for (auto& p : hist) {
+          _history.push_back(std::move(p));
+          _wrappedHistory.emplace_back();
+        }
         _runner.collectChoices(_choices);
         _storyEnded = _choices.empty();
         _selectedChoice = 0;
@@ -823,6 +977,11 @@ bool StoryPlayer::run(const dsn_device_info& dev, const std::string& storyBinPat
   rebuildLayout(dev);
   scrollToLatestTurn(dev);
   draw(dev);
+  if (_needsSave) {
+    saveProgress();
+    PerfLog::flush();
+    _needsSave = false;
+  }
 
   for (;;) {
     const unsigned ev = dsn_wait_event();
@@ -832,6 +991,7 @@ bool StoryPlayer::run(const dsn_device_info& dev, const std::string& storyBinPat
 
     if (type == DSN_EV_BACK) {
       saveProgress();
+      PerfLog::flush();
       return true;
     }
 
@@ -842,6 +1002,11 @@ bool StoryPlayer::run(const dsn_device_info& dev, const std::string& storyBinPat
     if (type == DSN_EV_CONFIRM && held) {
       if (runStoryMenu(dev)) return true;
       draw(dev);
+      if (_needsSave) {
+        saveProgress();
+        PerfLog::flush();
+        _needsSave = false;
+      }
       continue;
     }
 
@@ -861,21 +1026,26 @@ bool StoryPlayer::run(const dsn_device_info& dev, const std::string& storyBinPat
       case DSN_EV_PREV:
         if (sideways || !atBottom || _choices.empty()) {
           pageBackward(dev);
+          draw(dev);
         } else if (_selectedChoice > 0) {
+          const int prevSel = _selectedChoice;
           --_selectedChoice;
+          updateChoiceHighlight(dev, prevSel, _selectedChoice);
         } else {
           pageBackward(dev);
+          draw(dev);
         }
-        draw(dev);
         break;
 
       case DSN_EV_NEXT:
         if (sideways || !atBottom || _choices.empty()) {
           pageForward(dev);
+          draw(dev);
         } else if (_selectedChoice + 1 < static_cast<int>(_choices.size())) {
+          const int prevSel = _selectedChoice;
           ++_selectedChoice;
+          updateChoiceHighlight(dev, prevSel, _selectedChoice);
         }
-        draw(dev);
         break;
 
       case DSN_EV_CONFIRM:
@@ -884,10 +1054,14 @@ bool StoryPlayer::run(const dsn_device_info& dev, const std::string& storyBinPat
           draw(dev);
         } else if (!_choices.empty()) {
           selectChoice(dev, static_cast<size_t>(_selectedChoice));
-          draw(dev);
         } else {
           if (runStoryMenu(dev)) return true;
           draw(dev);
+          if (_needsSave) {
+            saveProgress();
+            PerfLog::flush();
+            _needsSave = false;
+          }
         }
         break;
 
@@ -898,6 +1072,11 @@ bool StoryPlayer::run(const dsn_device_info& dev, const std::string& storyBinPat
         if (hitContains(tx, ty, _menuBtnRect.x, _menuBtnRect.y, _menuBtnRect.w, _menuBtnRect.h)) {
           if (runStoryMenu(dev)) return true;
           draw(dev);
+          if (_needsSave) {
+            saveProgress();
+            PerfLog::flush();
+            _needsSave = false;
+          }
           break;
         }
 
@@ -907,7 +1086,6 @@ bool StoryPlayer::run(const dsn_device_info& dev, const std::string& storyBinPat
           const RectHit& r = _choiceHitRects[i];
           if (hitContains(tx, ty, r.x, r.y, r.w, r.h)) {
             selectChoice(dev, i);
-            draw(dev);
             picked = true;
             break;
           }
@@ -929,6 +1107,11 @@ bool StoryPlayer::run(const dsn_device_info& dev, const std::string& storyBinPat
       case DSN_EV_LONG_PRESS:
         if (runStoryMenu(dev)) return true;
         draw(dev);
+        if (_needsSave) {
+          saveProgress();
+          PerfLog::flush();
+          _needsSave = false;
+        }
         break;
 
       default:

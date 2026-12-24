@@ -1,6 +1,7 @@
 // eenk-dessen: Ink interactive fiction player for the dessen RV32IM sandbox.
 
 #include <cstring>
+#include <memory>
 
 #include "PerfLog.h"
 #include "StoryLibrary.h"
@@ -42,11 +43,11 @@ int main(void) {
     lastSelection = chosen;
     const std::string storyPath = library.entries()[static_cast<size_t>(chosen)].binPath;
 
-    // Scope StoryPlayer so its story buffer, fonts, and runner memory are
-    // completely freed before returning to the library screen.
+    // Heap-allocate StoryPlayer so it stays off the stack and releases all story,
+    // font, and runner memory immediately upon returning to the library screen.
     {
-      eenk_dsn::StoryPlayer player;
-      player.run(dev, storyPath);
+      auto player = std::make_unique<eenk_dsn::StoryPlayer>();
+      player->run(dev, storyPath);
     }
     eenk_dsn::PerfLog::flush();
   }

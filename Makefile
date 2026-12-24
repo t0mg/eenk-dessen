@@ -66,8 +66,8 @@ INCLUDES := -Isrc \
             -I$(INKCPP_DIR)/shared/public \
             -I$(INKCPP_DIR)/shared/private
 
-CFLAGS   := $(ARCH_FLAGS) $(OPT_FLAGS) -Wall -Wextra $(INCLUDES)
-CXXFLAGS := $(ARCH_FLAGS) $(OPT_FLAGS) -std=gnu++17 \
+CFLAGS   := $(ARCH_FLAGS) $(OPT_FLAGS) -MMD -MP -Wall -Wextra $(INCLUDES)
+CXXFLAGS := $(ARCH_FLAGS) $(OPT_FLAGS) -MMD -MP -std=gnu++17 \
             -fno-exceptions -fno-rtti -fno-threadsafe-statics \
             -Wall -Wextra $(INCLUDES)
 
@@ -170,3 +170,5 @@ test: $(OUT)/eenk.bin verify-isa runner
 
 clean:
 	rm -rf $(OUT)
+
+-include $(OBJS:.o=.d)

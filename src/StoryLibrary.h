@@ -32,7 +32,8 @@ class StoryLibrary {
   int run(const dsn_device_info& dev, int initialSelection = 0);
 
  private:
-  void draw(const dsn_device_info& dev, int selected, int pageOffset) const;
+  void draw(const dsn_device_info& dev, int selected, int pageOffset,
+            const char* statusOverride = nullptr) const;
   int rowsPerPage(const dsn_device_info& dev) const;
   int rowHeight(const dsn_device_info& dev) const;
 

@@ -78,14 +78,20 @@ size_t fileSize(const char* path) {
   if (trackedReadAt(path, plen, 0, &probe, 1) <= 0) return 0;
 
   // Exponential gallop to find an upper bound past EOF.
+  // Start at 32 KB when the file is at least that large to cut probe syscalls
+  // on typical story/media files from ~20 down to ~6.
   size_t lo = 1;
-  size_t hi = 1;
+  size_t hi = 32768;
   constexpr size_t kMaxProbe = 16u * 1024 * 1024;
-  while (hi < kMaxProbe) {
-    int got = trackedReadAt(path, plen, static_cast<unsigned>(hi), &probe, 1);
-    if (got <= 0) break;
+  if (trackedReadAt(path, plen, static_cast<unsigned>(hi), &probe, 1) > 0) {
     lo = hi + 1;
-    hi = std::min(kMaxProbe, hi * 2);
+    hi *= 2;
+    while (hi < kMaxProbe) {
+      int got = trackedReadAt(path, plen, static_cast<unsigned>(hi), &probe, 1);
+      if (got <= 0) break;
+      lo = hi + 1;
+      hi = std::min(kMaxProbe, hi * 2);
+    }
   }
   // Binary search exact EOF in [lo, hi].
   while (lo < hi) {
@@ -110,7 +116,7 @@ bool readWholeFile(const char* path, std::vector<uint8_t>& out, size_t maxBytes)
   if (sz == 0 || sz > maxBytes) return false;
   out.resize(sz);
 
-  constexpr size_t kChunk = 16384;
+  constexpr size_t kChunk = 65536;
   size_t offset = 0;
   while (offset < sz) {
     size_t want = std::min(kChunk, sz - offset);

@@ -139,7 +139,8 @@ int StoryLibrary::rowsPerPage(const dsn_device_info& dev) const {
   return std::max(1, avail / rh);
 }
 
-void StoryLibrary::draw(const dsn_device_info& dev, int selected, int pageOffset) const {
+void StoryLibrary::draw(const dsn_device_info& dev, int selected, int pageOffset,
+                        const char* statusOverride) const {
   const int w = dev.width;
   const int h = dev.height;
   const int bodyH = dsn_line_height(DSN_FONT_BODY);
@@ -201,7 +202,9 @@ void StoryLibrary::draw(const dsn_device_info& dev, int selected, int pageOffset
     const int totalPages = (static_cast<int>(_entries.size()) + perPage - 1) / perPage;
     const int curPage = pageOffset / perPage + 1;
     char foot[64];
-    if (totalPages > 1) {
+    if (statusOverride && statusOverride[0]) {
+      std::snprintf(foot, sizeof(foot), "%s", statusOverride);
+    } else if (totalPages > 1) {
       std::snprintf(foot, sizeof(foot), "Page %d of %d", curPage, totalPages);
     } else {
       std::snprintf(foot, sizeof(foot), "Select a story to play");
@@ -264,6 +267,7 @@ int StoryLibrary::run(const dsn_device_info& dev, int initialSelection) {
         break;
 
       case DSN_EV_CONFIRM:
+        draw(dev, selected, pageOffset, "Loading story...");
         return selected;
 
       case DSN_EV_TAP: {
@@ -277,6 +281,7 @@ int StoryLibrary::run(const dsn_device_info& dev, int initialSelection) {
           for (int i = pageOffset; i < endIdx; ++i) {
             const int ry = contentTop + (i - pageOffset) * (rh + 8);
             if (ty >= ry && ty < ry + rh) {
+              draw(dev, i, pageOffset, "Loading story...");
               return i;
             }
           }
