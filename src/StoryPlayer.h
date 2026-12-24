@@ -103,6 +103,7 @@ class StoryPlayer {
   // Paging & selection state
   int _scrollY = 0;
   int _selectedChoice = 0;
+  uint32_t _turnCount = 0;
   eenk::PageHistory _pageHistory;
 
   // Hit-testing rects from the last draw()

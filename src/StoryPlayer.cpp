@@ -1,9 +1,15 @@
 #include "StoryPlayer.h"
 #include "DessenFs.h"
+#include "PerfLog.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+
+extern "C" {
+uint32_t eenk_heap_used(void);
+uint32_t eenk_heap_capacity(void);
+}
 
 namespace eenk_dsn {
 
@@ -24,13 +30,24 @@ void drawTextClamped(int x, int y, int w, int h, const std::string& s,
   int len = static_cast<int>(s.size());
   if (len > 199) len = 199;
   dsn_text_box(x, y, w, h, s.c_str(), len, font, align, 1, flags);
+  PerfLog::counters().textCalls++;
 }
 
 int measureNativeWidth(const std::string& s, int font, int flags) {
   int len = static_cast<int>(s.size());
   if (len > 199) len = 199;
   unsigned packed = dsn_measure_text(s.c_str(), len, font, flags);
+  PerfLog::counters().measureCalls++;
+  PerfLog::counters().measureBytes += static_cast<uint32_t>(len);
   return static_cast<int>(packed >> 16);
+}
+
+size_t countHistoryChars(const std::deque<eenk::Paragraph>& hist) {
+  size_t n = 0;
+  for (const auto& p : hist) {
+    for (const auto& r : p.runs) n += r.text.size();
+  }
+  return n;
 }
 
 bool hitContains(int x, int y, int rx, int ry, int rw, int rh) {
@@ -58,32 +75,53 @@ int StoryPlayer::viewportBottom(const dsn_device_info& dev) const {
 
 bool StoryPlayer::loadStory(const std::string& storyBinPath) {
   _storyPath = storyBinPath;
+  _turnCount = 0;
   std::string baseStem;
   eenk::parseStoryPath(storyBinPath.c_str(), baseStem, _storyDir);
 
+  PerfLog::logf("STORY_OPEN path=%s", storyBinPath.c_str());
+
+  const uint32_t tRead0 = PerfLog::nowSec();
+  const PerfCounters cRead0 = PerfLog::snapshot();
   if (!readWholeFile(storyBinPath.c_str(), _storyBytes, 3u * 1024 * 1024)) {
     _errorMsg = "Could not read story file.";
+    PerfLog::logf("LOAD_READ FAIL path=%s", storyBinPath.c_str());
+    PerfLog::flush();
     return false;
   }
+  const uint32_t dtRead = PerfLog::nowSec() - tRead0;
+  const PerfCounters dcRead = PerfLog::snapshot() - cRead0;
 
+  const uint32_t tInk0 = PerfLog::nowSec();
   if (!_runner.loadFromBuffer(_storyBytes.data(), _storyBytes.size(), _meta, dsn_random())) {
     _errorMsg = "Invalid or incompatible Ink story.";
+    PerfLog::logf("LOAD_INK FAIL bytes=%u", static_cast<unsigned>(_storyBytes.size()));
+    PerfLog::flush();
     return false;
   }
+  const uint32_t dtInk = PerfLog::nowSec() - tInk0;
 
   // Load custom .epdfont family (story folder -> /fonts/ -> <appDir>/default.epdfont).
+  const uint32_t tFont0 = PerfLog::nowSec();
   char fontStem[16] = {};
   _meta.getFontStem(fontStem, sizeof(fontStem));
   _font.loadFamily(_storyDir.c_str(), fontStem, /*twoBitThreshold=*/2);
+  const uint32_t dtFont = PerfLog::nowSec() - tFont0;
 
   // Load .media ENKM illustration sidecar if present.
+  const uint32_t tMedia0 = PerfLog::nowSec();
   _media.loadForStory(storyBinPath.c_str());
+  const uint32_t dtMedia = PerfLog::nowSec() - tMedia0;
 
   // Initialize ENK3 save store inside appDir().
   _fsOps = makeEenkFileSystemOps();
+  const uint32_t tHash0 = PerfLog::nowSec();
   const uint32_t storyHash = fnv1a32(_storyBytes.data(), _storyBytes.size());
+  const uint32_t dtHash = PerfLog::nowSec() - tHash0;
   _saveStore.init(makeAppSavePath(storyBinPath.c_str()), storyHash);
 
+  const uint32_t tSave0 = PerfLog::nowSec();
+  const PerfCounters cSave0 = PerfLog::snapshot();
   bool restored = false;
   if (_saveStore.load(_fsOps) && _saveStore.hasMainProgress()) {
     std::vector<uint8_t> snap;
@@ -99,6 +137,23 @@ bool StoryPlayer::loadStory(const std::string& storyBinPath) {
       restored = true;
     }
   }
+  const uint32_t dtSaveLoad = PerfLog::nowSec() - tSave0;
+  const PerfCounters dcSaveLoad = PerfLog::snapshot() - cSave0;
+
+  PerfLog::logf("LOAD_DONE bytes=%u read=%us(rd=%u) ink=%us font=%us(%s,%uKB) media=%us(%d) hash=%us save_load=%us(restored=%d,rd=%u,hist=%u) heap=%u/%uKB",
+                static_cast<unsigned>(_storyBytes.size()),
+                static_cast<unsigned>(dtRead), static_cast<unsigned>(dcRead.fsReadCalls),
+                static_cast<unsigned>(dtInk),
+                static_cast<unsigned>(dtFont),
+                _font.isLoaded() ? _font.loadedName().c_str() : "native",
+                static_cast<unsigned>(_font.totalMemoryBytes() / 1024),
+                static_cast<unsigned>(dtMedia), _media.isLoaded() ? 1 : 0,
+                static_cast<unsigned>(dtHash),
+                static_cast<unsigned>(dtSaveLoad), restored ? 1 : 0,
+                static_cast<unsigned>(dcSaveLoad.fsReadCalls),
+                static_cast<unsigned>(_history.size()),
+                static_cast<unsigned>(eenk_heap_used() / 1024),
+                static_cast<unsigned>(eenk_heap_capacity() / 1024));
 
   if (!restored) {
     startFresh();
@@ -122,6 +177,7 @@ void StoryPlayer::startFresh() {
 void StoryPlayer::recordCheckpoint(const std::string& title) {
   const size_t snapLen = _runner.computeSnapshotSize();
   if (snapLen == 0) return;
+  PerfLog::logf("CHECKPOINT title='%s' snap=%uB", title.c_str(), static_cast<unsigned>(snapLen));
   _saveStore.setCheckpointBorrowed(
       title, snapLen, _history,
       [this](eenk::IWriter& w) -> size_t { return _runner.streamSnapshotTo(w); });
@@ -132,16 +188,22 @@ void StoryPlayer::applyTurn(bool markPreviousOld) {
     for (auto& p : _history) p.isOld = true;
   }
 
+  const uint32_t t0 = PerfLog::nowSec();
   eenk::TurnResult turn;
   _runner.stepTurn(turn, [this](const std::string& cpTitle) {
     recordCheckpoint(cpTitle);
   });
+  const uint32_t dt = PerfLog::nowSec() - t0;
 
   if (turn.runtimeError) {
     _errorMsg = turn.errorMessage.empty() ? "Story runtime error" : turn.errorMessage;
   }
 
+  size_t newChars = 0;
+  size_t newImgs = 0;
   for (auto& p : turn.paragraphs) {
+    if (p.isImage) ++newImgs;
+    for (const auto& r : p.runs) newChars += r.text.size();
     p.isOld = false;
     _history.push_back(std::move(p));
   }
@@ -152,15 +214,31 @@ void StoryPlayer::applyTurn(bool markPreviousOld) {
   _choices = std::move(turn.choices);
   _storyEnded = turn.storyEnded || _choices.empty();
   _selectedChoice = 0;
+  ++_turnCount;
+
+  PerfLog::logf("STEP turn=%u dt=%us new_paras=%u new_chars=%u new_imgs=%u choices=%u hist_paras=%u hist_chars=%u",
+                static_cast<unsigned>(_turnCount), static_cast<unsigned>(dt),
+                static_cast<unsigned>(turn.paragraphs.size()), static_cast<unsigned>(newChars),
+                static_cast<unsigned>(newImgs), static_cast<unsigned>(_choices.size()),
+                static_cast<unsigned>(_history.size()),
+                static_cast<unsigned>(countHistoryChars(_history)));
 }
 
 void StoryPlayer::saveProgress() {
+  const uint32_t t0 = PerfLog::nowSec();
+  const PerfCounters c0 = PerfLog::snapshot();
   const size_t snapLen = _runner.computeSnapshotSize();
   if (snapLen == 0) return;
   _saveStore.setMainProgressStreaming(
       snapLen, _history,
       [this](eenk::IWriter& w) -> size_t { return _runner.streamSnapshotTo(w); });
-  _saveStore.write(_fsOps);
+  bool ok = _saveStore.write(_fsOps);
+  const uint32_t dt = PerfLog::nowSec() - t0;
+  const PerfCounters dc = PerfLog::snapshot() - c0;
+  PerfLog::logf("SAVE ok=%d dt=%us snap=%uB wr=%u(%uB) rd=%u(%uB)",
+                ok ? 1 : 0, static_cast<unsigned>(dt), static_cast<unsigned>(snapLen),
+                static_cast<unsigned>(dc.fsWriteCalls), static_cast<unsigned>(dc.fsWriteBytes),
+                static_cast<unsigned>(dc.fsReadCalls), static_cast<unsigned>(dc.fsReadBytes));
 }
 
 void StoryPlayer::wrapNativeText(const std::string& text, int maxWidth,
@@ -199,6 +277,9 @@ void StoryPlayer::wrapNativeText(const std::string& text, int maxWidth,
 }
 
 void StoryPlayer::rebuildLayout(const dsn_device_info& dev) {
+  const uint32_t t0 = PerfLog::nowSec();
+  const PerfCounters c0 = PerfLog::snapshot();
+
   _lines.clear();
   _lineMetrics.clear();
   _choiceLayouts.clear();
@@ -290,6 +371,21 @@ void StoryPlayer::rebuildLayout(const dsn_device_info& dev) {
     _choiceMetrics.totalHeight = _choiceMetrics.marginY + choicesSum;
   }
   _totalContentH = _totalNarrativeH + _choiceMetrics.totalHeight;
+
+  const uint32_t dt = PerfLog::nowSec() - t0;
+  const PerfCounters dc = PerfLog::snapshot() - c0;
+  PerfLog::logf("LAYOUT dt=%us font=%s hist_paras=%u hist_chars=%u lines=%u choices=%u measure=%u(%uB) totalH=%d heap=%u/%uKB",
+                static_cast<unsigned>(dt),
+                _font.isLoaded() ? _font.loadedName().c_str() : "native",
+                static_cast<unsigned>(_history.size()),
+                static_cast<unsigned>(countHistoryChars(_history)),
+                static_cast<unsigned>(_lines.size()),
+                static_cast<unsigned>(_choiceLayouts.size()),
+                static_cast<unsigned>(dc.measureCalls),
+                static_cast<unsigned>(dc.measureBytes),
+                _totalContentH,
+                static_cast<unsigned>(eenk_heap_used() / 1024),
+                static_cast<unsigned>(eenk_heap_capacity() / 1024));
 }
 
 void StoryPlayer::drawTopBar(const dsn_device_info& dev, int barH) const {
@@ -322,6 +418,9 @@ void StoryPlayer::drawTopBar(const dsn_device_info& dev, int barH) const {
 }
 
 void StoryPlayer::draw(const dsn_device_info& dev) {
+  const uint32_t t0 = PerfLog::nowSec();
+  const PerfCounters c0 = PerfLog::snapshot();
+
   const int w = dev.width;
   const int h = dev.height;
   const int bodyH = dsn_line_height(DSN_FONT_BODY);
@@ -441,7 +540,18 @@ void StoryPlayer::draw(const dsn_device_info& dev) {
     dsn_button_hints(kHintsChoose, static_cast<int>(sizeof(kHintsChoose) - 1));
   }
 
+  const uint32_t dtPreRefresh = PerfLog::nowSec() - t0;
+  const PerfCounters dc = PerfLog::snapshot() - c0;
   dsn_refresh();
+  const uint32_t dtTotal = PerfLog::nowSec() - t0;
+
+  PerfLog::logf("DRAW dt=%us(build=%us) scroll=%d/%d txt=%u bmp=%u(%uB) rd=%u(%uB)",
+                static_cast<unsigned>(dtTotal), static_cast<unsigned>(dtPreRefresh),
+                _scrollY, maxScroll,
+                static_cast<unsigned>(dc.textCalls),
+                static_cast<unsigned>(dc.bitmapCalls), static_cast<unsigned>(dc.bitmapBytes),
+                static_cast<unsigned>(dc.fsReadCalls), static_cast<unsigned>(dc.fsReadBytes));
+  PerfLog::flush();
 }
 
 void StoryPlayer::pageForward(const dsn_device_info& dev) {
@@ -497,6 +607,10 @@ void StoryPlayer::scrollToLatestTurn(const dsn_device_info& dev) {
 void StoryPlayer::selectChoice(const dsn_device_info& dev, size_t idx) {
   if (idx >= _choices.size()) return;
 
+  const uint32_t t0 = PerfLog::nowSec();
+  PerfLog::logf("CHOOSE idx=%u text='%.40s'", static_cast<unsigned>(idx),
+                _choices[idx].rawText.c_str());
+
   eenk::ChooseResult res = _runner.choose(idx);
   if (!res.ok) return;
   if (res.hasCheckpointTag) {
@@ -507,6 +621,7 @@ void StoryPlayer::selectChoice(const dsn_device_info& dev, size_t idx) {
   saveProgress();
   rebuildLayout(dev);
   scrollToLatestTurn(dev);
+  PerfLog::logf("CHOOSE_DONE dt=%us", static_cast<unsigned>(PerfLog::nowSec() - t0));
 }
 
 bool StoryPlayer::runCheckpointPicker(const dsn_device_info& dev) {

@@ -1,9 +1,15 @@
 #include "StoryLibrary.h"
 #include "DessenFs.h"
+#include "PerfLog.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+
+extern "C" {
+uint32_t eenk_heap_used(void);
+uint32_t eenk_heap_capacity(void);
+}
 
 namespace eenk_dsn {
 
@@ -93,6 +99,9 @@ void scanRoot(const char* root, std::vector<StoryEntry>& out) {
 }  // namespace
 
 void StoryLibrary::scan() {
+  const uint32_t t0 = PerfLog::nowSec();
+  const PerfCounters c0 = PerfLog::snapshot();
+
   _entries.clear();
   scanRoot("/stories", _entries);
   if (_entries.empty()) {
@@ -101,6 +110,15 @@ void StoryLibrary::scan() {
   std::sort(_entries.begin(), _entries.end(), [](const StoryEntry& a, const StoryEntry& b) {
     return a.title < b.title;
   });
+
+  const uint32_t dt = PerfLog::nowSec() - t0;
+  const PerfCounters dc = PerfLog::snapshot() - c0;
+  PerfLog::logf("LIB_SCAN stories=%u dt=%us fs_reads=%u(%uB) heap=%u/%uKB",
+                static_cast<unsigned>(_entries.size()), static_cast<unsigned>(dt),
+                static_cast<unsigned>(dc.fsReadCalls), static_cast<unsigned>(dc.fsReadBytes),
+                static_cast<unsigned>(eenk_heap_used() / 1024),
+                static_cast<unsigned>(eenk_heap_capacity() / 1024));
+  PerfLog::flush();
 }
 
 int StoryLibrary::rowHeight(const dsn_device_info& dev) const {

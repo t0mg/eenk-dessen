@@ -1,4 +1,5 @@
 #include "DessenFs.h"
+#include "PerfLog.h"
 
 #include <algorithm>
 #include <cstring>
@@ -10,6 +11,13 @@ extern "C" {
 namespace eenk_dsn {
 
 namespace {
+
+int trackedReadAt(const char* path, int plen, unsigned offset, void* data, int len) {
+  int got = dsn_fs_read_at(path, plen, offset, data, len);
+  PerfLog::counters().fsReadCalls++;
+  if (got > 0) PerfLog::counters().fsReadBytes += static_cast<uint32_t>(got);
+  return got;
+}
 
 class VectorWriter final : public eenk::IWriter {
  public:
@@ -39,7 +47,10 @@ void clearWriteCache() {
 bool writeWholeFile(const char* path, const uint8_t* data, size_t size) {
   if (!path || !path[0]) return false;
   const int plen = static_cast<int>(std::strlen(path));
-  return dsn_fs_write(path, plen, data, static_cast<int>(size)) >= 0;
+  int rc = dsn_fs_write(path, plen, data, static_cast<int>(size));
+  PerfLog::counters().fsWriteCalls++;
+  if (rc >= 0) PerfLog::counters().fsWriteBytes += static_cast<uint32_t>(size);
+  return rc >= 0;
 }
 
 }  // namespace
@@ -56,7 +67,7 @@ std::string appDir() {
 bool fileExists(const char* path) {
   if (!path || !path[0]) return false;
   uint8_t probe = 0;
-  int n = dsn_fs_read_at(path, static_cast<int>(std::strlen(path)), 0, &probe, 1);
+  int n = trackedReadAt(path, static_cast<int>(std::strlen(path)), 0, &probe, 1);
   return n >= 0;
 }
 
@@ -64,14 +75,14 @@ size_t fileSize(const char* path) {
   if (!path || !path[0]) return 0;
   const int plen = static_cast<int>(std::strlen(path));
   uint8_t probe = 0;
-  if (dsn_fs_read_at(path, plen, 0, &probe, 1) <= 0) return 0;
+  if (trackedReadAt(path, plen, 0, &probe, 1) <= 0) return 0;
 
   // Exponential gallop to find an upper bound past EOF.
   size_t lo = 1;
   size_t hi = 1;
   constexpr size_t kMaxProbe = 16u * 1024 * 1024;
   while (hi < kMaxProbe) {
-    int got = dsn_fs_read_at(path, plen, static_cast<unsigned>(hi), &probe, 1);
+    int got = trackedReadAt(path, plen, static_cast<unsigned>(hi), &probe, 1);
     if (got <= 0) break;
     lo = hi + 1;
     hi = std::min(kMaxProbe, hi * 2);
@@ -79,7 +90,7 @@ size_t fileSize(const char* path) {
   // Binary search exact EOF in [lo, hi].
   while (lo < hi) {
     size_t mid = lo + (hi - lo) / 2;
-    int got = dsn_fs_read_at(path, plen, static_cast<unsigned>(mid), &probe, 1);
+    int got = trackedReadAt(path, plen, static_cast<unsigned>(mid), &probe, 1);
     if (got > 0) {
       lo = mid + 1;
     } else {
@@ -103,8 +114,8 @@ bool readWholeFile(const char* path, std::vector<uint8_t>& out, size_t maxBytes)
   size_t offset = 0;
   while (offset < sz) {
     size_t want = std::min(kChunk, sz - offset);
-    int got = dsn_fs_read_at(path, plen, static_cast<unsigned>(offset),
-                             out.data() + offset, static_cast<int>(want));
+    int got = trackedReadAt(path, plen, static_cast<unsigned>(offset),
+                            out.data() + offset, static_cast<int>(want));
     if (got <= 0) {
       out.clear();
       return false;
@@ -199,9 +210,9 @@ size_t DessenFileReader::read(void* buf, size_t size) {
 
     // Large direct read bypasses internal buffer.
     if (size - total >= kBufSize) {
-      int got = dsn_fs_read_at(_path.c_str(), static_cast<int>(_path.size()),
-                               static_cast<unsigned>(_pos), dst + total,
-                               static_cast<int>(size - total));
+      int got = trackedReadAt(_path.c_str(), static_cast<int>(_path.size()),
+                              static_cast<unsigned>(_pos), dst + total,
+                              static_cast<int>(size - total));
       if (got <= 0) {
         _eof = true;
         break;
@@ -212,8 +223,8 @@ size_t DessenFileReader::read(void* buf, size_t size) {
       continue;
     }
 
-    int got = dsn_fs_read_at(_path.c_str(), static_cast<int>(_path.size()),
-                             static_cast<unsigned>(_pos), _buf, static_cast<int>(kBufSize));
+    int got = trackedReadAt(_path.c_str(), static_cast<int>(_path.size()),
+                            static_cast<unsigned>(_pos), _buf, static_cast<int>(kBufSize));
     if (got <= 0) {
       _eof = true;
       break;

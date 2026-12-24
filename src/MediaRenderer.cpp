@@ -1,5 +1,6 @@
 #include "MediaRenderer.h"
 #include "DessenFs.h"
+#include "PerfLog.h"
 
 #include <algorithm>
 #include <cstring>
@@ -73,6 +74,8 @@ void MediaRenderer::draw(const char* imagePath, int x, int y, int maxWidth,
     const uint32_t offset = meta.offset + static_cast<uint32_t>((startRow + done) * fileRowBytes);
     const int want = batch * fileRowBytes;
     const int got = dsn_fs_read_at(_mediaPath.c_str(), plen, offset, strip.data(), want);
+    PerfLog::counters().fsReadCalls++;
+    if (got > 0) PerfLog::counters().fsReadBytes += static_cast<uint32_t>(got);
     if (got < want) break;
 
     if (drawRowBytes < fileRowBytes) {
@@ -84,8 +87,11 @@ void MediaRenderer::draw(const char* imagePath, int x, int y, int maxWidth,
     }
 
     // ENKM bitmaps follow the same 1-bit convention as ImageWidget (0 = black ink, 1 = white).
-    dsn_bitmap(drawX, drawY + done, drawW, batch, strip.data(), batch * drawRowBytes,
+    const int bmpBytes = batch * drawRowBytes;
+    dsn_bitmap(drawX, drawY + done, drawW, batch, strip.data(), bmpBytes,
                drawW, batch, DSN_BITMAP_MASK, DSN_BITMAP_CENTER, DSN_BLACK, 0);
+    PerfLog::counters().bitmapCalls++;
+    PerfLog::counters().bitmapBytes += static_cast<uint32_t>(bmpBytes);
     done += batch;
   }
 }

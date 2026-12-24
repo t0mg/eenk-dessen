@@ -1,5 +1,6 @@
 #include "EpdFontBlitter.h"
 #include "DessenFs.h"
+#include "PerfLog.h"
 
 #include <algorithm>
 #include <cstring>
@@ -455,8 +456,11 @@ void EpdFontFamilyBlitter::drawRuns(int x, int y, int maxWidth,
     }
   }
 
-  dsn_bitmap(x, y, blitW, canvasH, _lineCanvas.data(), blitStride * canvasH,
+  const int bmpBytes = blitStride * canvasH;
+  dsn_bitmap(x, y, blitW, canvasH, _lineCanvas.data(), bmpBytes,
              blitW, canvasH, DSN_BITMAP_BW, DSN_BITMAP_CENTER, color, 0);
+  PerfLog::counters().bitmapCalls++;
+  PerfLog::counters().bitmapBytes += static_cast<uint32_t>(bmpBytes);
 }
 
 void EpdFontFamilyBlitter::drawText(int x, int y, int maxWidth, const char* text, size_t len,
