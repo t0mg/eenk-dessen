@@ -1,0 +1,5 @@
+{
+  "title": "eenk",
+  "description": "Play Ink interactive fiction stories with custom fonts and illustrations",
+  "requires": ["psram"]
+}

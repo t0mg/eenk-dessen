@@ -1,0 +1,42 @@
+#pragma once
+
+#include <string>
+#include <vector>
+
+#include <eenk/EenkMeta.h>
+
+extern "C" {
+#include "dessen.h"
+}
+
+namespace eenk_dsn {
+
+struct StoryEntry {
+  std::string binPath;
+  std::string title;
+  std::string author;
+  std::string fontStem;
+  bool hasMedia = false;
+  bool hasSave = false;
+};
+
+// Scans /stories/ (and /eenk/ as fallback) for compiled .bin Ink stories and
+// runs the library selection screen.
+class StoryLibrary {
+ public:
+  void scan();
+  const std::vector<StoryEntry>& entries() const { return _entries; }
+
+  // Show the library UI and block until the user selects a story (returns its
+  // index in entries()) or backs out to exit the app (returns -1).
+  int run(const dsn_device_info& dev, int initialSelection = 0);
+
+ private:
+  void draw(const dsn_device_info& dev, int selected, int pageOffset) const;
+  int rowsPerPage(const dsn_device_info& dev) const;
+  int rowHeight(const dsn_device_info& dev) const;
+
+  std::vector<StoryEntry> _entries;
+};
+
+}  // namespace eenk_dsn

@@ -1,0 +1,14 @@
+[submodule "deps/dessen"]
+	path = deps/dessen
+	url = https://github.com/Free-Ink/dessen.git
+[submodule "deps/freeink-sdk"]
+	path = deps/freeink-sdk
+	url = https://github.com/Free-Ink/freeink-sdk.git
+[submodule "deps/eenk"]
+	path = deps/eenk
+	url = https://github.com/t0mg/eenk.git
+	branch = main
+[submodule "deps/inkcpp"]
+	path = deps/inkcpp
+	url = https://github.com/t0mg/inkcpp.git
+	branch = eenk-patches

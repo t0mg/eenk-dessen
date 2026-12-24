@@ -1,0 +1,124 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include <eenk/EenkMarkup.h>
+
+namespace eenk_dsn {
+
+// A single loaded .epdfont face whose glyph bitmaps have been pre-unpacked
+// at load time into row-aligned 1-bit MSB-first bitmaps for fast blitting.
+class EpdFontFace {
+ public:
+  struct Glyph {
+    uint8_t width = 0;
+    uint8_t height = 0;
+    uint8_t advanceX = 0;
+    uint8_t stride = 0;    // bytes per unpacked 1-bit row: (width + 7) / 8
+    int16_t left = 0;
+    int16_t top = 0;
+    uint32_t offset = 0;   // byte offset into _bitmap1b
+  };
+
+  struct Interval {
+    uint32_t first = 0;
+    uint32_t last = 0;
+    uint32_t offset = 0;
+  };
+
+  // Load an .epdfont file from SD via dsn_fs_read_at().
+  // `twoBitThreshold`: minimum raw 2-bit ink level (1..3) treated as black.
+  //   1 matches GfxRenderer::BW (fuller strokes); 2 gives crisper 1-bit stems.
+  bool load(const char* path, uint8_t twoBitThreshold = 2);
+  void unload();
+
+  bool isLoaded() const { return !_glyphs.empty(); }
+  int advanceY() const { return _advanceY; }
+  int ascender() const { return _ascender; }
+  int descender() const { return _descender; }
+
+  const Glyph* findGlyph(uint32_t cp) const;
+  const uint8_t* bitmapData() const { return _bitmap1b.data(); }
+  size_t memoryBytes() const {
+    return _intervals.size() * sizeof(Interval) + _glyphs.size() * sizeof(Glyph) + _bitmap1b.size();
+  }
+
+ private:
+  static constexpr int kAsciiMin = 0x20;
+  static constexpr int kAsciiMax = 0x7E;
+  static constexpr int kAsciiCount = kAsciiMax - kAsciiMin + 1;
+
+  std::vector<Interval> _intervals;
+  std::vector<Glyph> _glyphs;
+  std::vector<uint8_t> _bitmap1b;
+  int32_t _asciiLut[kAsciiCount] = {};  // glyph index or -1
+  int _advanceY = 24;
+  int _ascender = 18;
+  int _descender = -6;
+};
+
+// A 4-variant .epdfont family (Regular, Bold, Italic, BoldItalic) with
+// automatic synthetic bold / synthetic italic fallback and a reusable 1-bit
+// line-strip compositor that blits rich-text lines via a single dsn_bitmap().
+class EpdFontFamilyBlitter {
+ public:
+  // Resolve and load a font family following eenk's priority chain:
+  //   1. <storyDir>/<fontStem>.epdfont (+ -bold, -italic, -bolditalic)
+  //   2. /fonts/<fontStem>.epdfont
+  //   3. <appDir>/default.epdfont (optional bundled fallback)
+  // Returns true if at least a Regular face was loaded.
+  bool loadFamily(const char* storyDir, const char* fontStem, uint8_t twoBitThreshold = 2);
+  void unload();
+
+  bool isLoaded() const { return _faces[0].isLoaded(); }
+  const std::string& loadedName() const { return _loadedName; }
+  int lineHeight() const { return _lineHeight; }
+  int ascender() const { return _ascender; }
+  size_t totalMemoryBytes() const;
+
+  // Measure the pixel width of a single UTF-8 string in `style`.
+  int measureText(const char* text, size_t len, eenk::TextStyle style) const;
+  int measureText(const std::string& text, eenk::TextStyle style) const {
+    return measureText(text.c_str(), text.size(), style);
+  }
+
+  // Measure the total pixel width of a sequence of styled runs.
+  int measureRuns(const std::vector<eenk::StyledRun>& runs) const;
+
+  // Composite a sequence of styled runs onto the 1-bit line buffer and blit
+  // it at (x, y) in a single dsn_bitmap() call (`color` = DSN_BLACK or DSN_WHITE).
+  void drawRuns(int x, int y, int maxWidth, const std::vector<eenk::StyledRun>& runs,
+                int color = 1 /* DSN_BLACK */);
+
+  // Convenience for drawing a single styled string.
+  void drawText(int x, int y, int maxWidth, const char* text, size_t len,
+                eenk::TextStyle style, int color = 1 /* DSN_BLACK */);
+
+  // Word-wrap a paragraph's styled runs into visual lines fitting `maxWidth`.
+  void wrapRuns(const std::vector<eenk::StyledRun>& runs, int maxWidth,
+                std::vector<std::vector<eenk::StyledRun>>& outLines) const;
+
+ private:
+  struct ResolvedFace {
+    const EpdFontFace* face = nullptr;
+    bool synthBold = false;
+    bool synthItalic = false;
+  };
+
+  ResolvedFace resolveStyle(eenk::TextStyle style) const;
+  void blitGlyphToCanvas(const EpdFontFace& face, const EpdFontFace::Glyph& g,
+                         int cursorX, int baselineY, bool synthBold, bool synthItalic,
+                         int canvasW, int canvasH, int canvasStride);
+
+  // 0: Regular, 1: Bold, 2: Italic, 3: BoldItalic
+  EpdFontFace _faces[4];
+  std::string _loadedName;
+  int _lineHeight = 28;
+  int _ascender = 20;
+  std::vector<uint8_t> _lineCanvas;
+};
+
+}  // namespace eenk_dsn

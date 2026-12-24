@@ -1,0 +1,825 @@
+#include "StoryPlayer.h"
+#include "DessenFs.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+
+namespace eenk_dsn {
+
+namespace {
+
+// FNV-1a 32-bit hash over the story payload for ENK3 save verification.
+uint32_t fnv1a32(const uint8_t* data, size_t len) {
+  uint32_t h = 2166136261u;
+  for (size_t i = 0; i < len; ++i) {
+    h ^= data[i];
+    h *= 16777619u;
+  }
+  return h;
+}
+
+void drawTextClamped(int x, int y, int w, int h, const std::string& s,
+                     int font, int align, int flags) {
+  int len = static_cast<int>(s.size());
+  if (len > 199) len = 199;
+  dsn_text_box(x, y, w, h, s.c_str(), len, font, align, 1, flags);
+}
+
+int measureNativeWidth(const std::string& s, int font, int flags) {
+  int len = static_cast<int>(s.size());
+  if (len > 199) len = 199;
+  unsigned packed = dsn_measure_text(s.c_str(), len, font, flags);
+  return static_cast<int>(packed >> 16);
+}
+
+bool hitContains(int x, int y, int rx, int ry, int rw, int rh) {
+  return rw > 0 && rh > 0 && x >= rx && x < rx + rw && y >= ry && y < ry + rh;
+}
+
+}  // namespace
+
+int StoryPlayer::narrativeLineHeight() const {
+  if (_font.isLoaded()) {
+    return _font.lineHeight() + 4;
+  }
+  return dsn_line_height(DSN_FONT_BODY) + 4;
+}
+
+int StoryPlayer::viewportTop() const {
+  const int barH = dsn_line_height(DSN_FONT_BODY) + 16;
+  return 8 + barH + 12;
+}
+
+int StoryPlayer::viewportBottom(const dsn_device_info& dev) const {
+  const int smallH = dsn_line_height(DSN_FONT_SMALL);
+  return static_cast<int>(dev.height) - static_cast<int>(dev.hint_height) - smallH - 18;
+}
+
+bool StoryPlayer::loadStory(const std::string& storyBinPath) {
+  _storyPath = storyBinPath;
+  std::string baseStem;
+  eenk::parseStoryPath(storyBinPath.c_str(), baseStem, _storyDir);
+
+  if (!readWholeFile(storyBinPath.c_str(), _storyBytes, 3u * 1024 * 1024)) {
+    _errorMsg = "Could not read story file.";
+    return false;
+  }
+
+  if (!_runner.loadFromBuffer(_storyBytes.data(), _storyBytes.size(), _meta, dsn_random())) {
+    _errorMsg = "Invalid or incompatible Ink story.";
+    return false;
+  }
+
+  // Load custom .epdfont family (story folder -> /fonts/ -> <appDir>/default.epdfont).
+  char fontStem[16] = {};
+  _meta.getFontStem(fontStem, sizeof(fontStem));
+  _font.loadFamily(_storyDir.c_str(), fontStem, /*twoBitThreshold=*/2);
+
+  // Load .media ENKM illustration sidecar if present.
+  _media.loadForStory(storyBinPath.c_str());
+
+  // Initialize ENK3 save store inside appDir().
+  _fsOps = makeEenkFileSystemOps();
+  const uint32_t storyHash = fnv1a32(_storyBytes.data(), _storyBytes.size());
+  _saveStore.init(makeAppSavePath(storyBinPath.c_str()), storyHash);
+
+  bool restored = false;
+  if (_saveStore.load(_fsOps) && _saveStore.hasMainProgress()) {
+    std::vector<uint8_t> snap;
+    std::vector<eenk::Paragraph> savedHistory;
+    if (_saveStore.takeMainProgress(snap, savedHistory) &&
+        _runner.loadSnapshot(snap.data(), snap.size())) {
+      _history.clear();
+      for (auto& p : savedHistory) {
+        _history.push_back(std::move(p));
+      }
+      _runner.collectChoices(_choices);
+      _storyEnded = _choices.empty();
+      restored = true;
+    }
+  }
+
+  if (!restored) {
+    startFresh();
+  }
+  return true;
+}
+
+void StoryPlayer::startFresh() {
+  _history.clear();
+  _choices.clear();
+  _storyEnded = false;
+  _scrollY = 0;
+  _selectedChoice = 0;
+  _pageHistory.clear();
+
+  _runner.createFreshRunner(dsn_random());
+  applyTurn(/*markPreviousOld=*/false);
+  saveProgress();
+}
+
+void StoryPlayer::recordCheckpoint(const std::string& title) {
+  const size_t snapLen = _runner.computeSnapshotSize();
+  if (snapLen == 0) return;
+  _saveStore.setCheckpointBorrowed(
+      title, snapLen, _history,
+      [this](eenk::IWriter& w) -> size_t { return _runner.streamSnapshotTo(w); });
+}
+
+void StoryPlayer::applyTurn(bool markPreviousOld) {
+  if (markPreviousOld) {
+    for (auto& p : _history) p.isOld = true;
+  }
+
+  eenk::TurnResult turn;
+  _runner.stepTurn(turn, [this](const std::string& cpTitle) {
+    recordCheckpoint(cpTitle);
+  });
+
+  if (turn.runtimeError) {
+    _errorMsg = turn.errorMessage.empty() ? "Story runtime error" : turn.errorMessage;
+  }
+
+  for (auto& p : turn.paragraphs) {
+    p.isOld = false;
+    _history.push_back(std::move(p));
+  }
+  while (_history.size() > kMaxHistoryParagraphs) {
+    _history.pop_front();
+  }
+
+  _choices = std::move(turn.choices);
+  _storyEnded = turn.storyEnded || _choices.empty();
+  _selectedChoice = 0;
+}
+
+void StoryPlayer::saveProgress() {
+  const size_t snapLen = _runner.computeSnapshotSize();
+  if (snapLen == 0) return;
+  _saveStore.setMainProgressStreaming(
+      snapLen, _history,
+      [this](eenk::IWriter& w) -> size_t { return _runner.streamSnapshotTo(w); });
+  _saveStore.write(_fsOps);
+}
+
+void StoryPlayer::wrapNativeText(const std::string& text, int maxWidth,
+                                 std::vector<std::vector<eenk::StyledRun>>& outLines) const {
+  outLines.clear();
+  if (text.empty() || maxWidth <= 0) return;
+
+  std::string cur;
+  size_t i = 0;
+  while (i < text.size()) {
+    if (text[i] == '\n') {
+      if (!cur.empty()) {
+        outLines.push_back({eenk::StyledRun(cur, eenk::TextStyle::Regular)});
+        cur.clear();
+      }
+      ++i;
+      continue;
+    }
+    while (i < text.size() && (text[i] == ' ' || text[i] == '\t')) ++i;
+    size_t j = i;
+    while (j < text.size() && text[j] != ' ' && text[j] != '\t' && text[j] != '\n') ++j;
+    if (j == i) continue;
+    std::string word = text.substr(i, j - i);
+    std::string candidate = cur.empty() ? word : (cur + " " + word);
+    if (!cur.empty() && measureNativeWidth(candidate, DSN_FONT_BODY, 0) > maxWidth) {
+      outLines.push_back({eenk::StyledRun(cur, eenk::TextStyle::Regular)});
+      cur = std::move(word);
+    } else {
+      cur = std::move(candidate);
+    }
+    i = j;
+  }
+  if (!cur.empty()) {
+    outLines.push_back({eenk::StyledRun(cur, eenk::TextStyle::Regular)});
+  }
+}
+
+void StoryPlayer::rebuildLayout(const dsn_device_info& dev) {
+  _lines.clear();
+  _lineMetrics.clear();
+  _choiceLayouts.clear();
+  _choiceMetrics = eenk::ChoiceListMetrics{};
+
+  const int contentW = static_cast<int>(dev.width) - kMarginX * 2;
+  const int lh = narrativeLineHeight();
+  const int paraGap = lh / 2;
+
+  bool sawOld = false;
+  bool insertedSep = false;
+
+  for (const auto& para : _history) {
+    if (para.isOld) {
+      sawOld = true;
+    } else if (sawOld && !insertedSep) {
+      VisualLine sep;
+      sep.isSeparator = true;
+      sep.drawHeight = 16;
+      sep.totalHeight = 24;
+      _lines.push_back(std::move(sep));
+      insertedSep = true;
+    }
+
+    if (para.isImage) {
+      int imgH = _media.isLoaded() ? _media.getImageHeight(para.imagePath.c_str()) : 0;
+      if (imgH > 0) {
+        VisualLine vl;
+        vl.isImage = true;
+        vl.imagePath = para.imagePath;
+        vl.isOld = para.isOld;
+        vl.drawHeight = imgH;
+        vl.totalHeight = imgH + paraGap;
+        _lines.push_back(std::move(vl));
+      }
+      continue;
+    }
+
+    std::vector<std::vector<eenk::StyledRun>> wrapped;
+    if (_font.isLoaded()) {
+      _font.wrapRuns(para.runs, contentW, wrapped);
+    } else {
+      wrapNativeText(para.plainText(), contentW, wrapped);
+    }
+
+    for (size_t li = 0; li < wrapped.size(); ++li) {
+      VisualLine vl;
+      vl.runs = std::move(wrapped[li]);
+      vl.isOld = para.isOld;
+      vl.drawHeight = lh;
+      vl.totalHeight = lh + (li + 1 == wrapped.size() ? paraGap : 0);
+      _lines.push_back(std::move(vl));
+    }
+  }
+
+  _lineMetrics.reserve(_lines.size());
+  for (const auto& vl : _lines) {
+    _lineMetrics.push_back({vl.totalHeight, vl.drawHeight});
+  }
+  _lineOffsets = eenk::buildLineStartOffsets(_lineMetrics);
+  _totalNarrativeH = _lineOffsets.empty() ? 0 : _lineOffsets.back();
+
+  // Lay out choices below narrative
+  _choiceMetrics.marginY = 12;
+  _choiceMetrics.choicePadding = kChoiceGap;
+  const int choiceTextW = contentW - kChoicePadX * 2;
+  int choicesSum = 0;
+
+  for (const auto& ch : _choices) {
+    ChoiceLayout cl;
+    if (_font.isLoaded()) {
+      _font.wrapRuns(ch.runs, choiceTextW, cl.lines);
+    } else {
+      wrapNativeText(ch.rawText, choiceTextW, cl.lines);
+    }
+    if (cl.lines.empty()) {
+      cl.lines.push_back({eenk::StyledRun(ch.rawText, eenk::TextStyle::Regular)});
+    }
+    cl.height = std::max(44, static_cast<int>(cl.lines.size()) * lh + kChoicePadY * 2);
+    _choiceMetrics.blockHeights.push_back(cl.height);
+    choicesSum += cl.height + kChoiceGap;
+    _choiceLayouts.push_back(std::move(cl));
+  }
+
+  if (!_choiceLayouts.empty()) {
+    // Drop trailing gap after the final choice so a page that fits the last
+    // choice doesn't report a phantom scroll offset.
+    if (choicesSum >= kChoiceGap) choicesSum -= kChoiceGap;
+    _choiceMetrics.totalHeight = _choiceMetrics.marginY + choicesSum;
+  }
+  _totalContentH = _totalNarrativeH + _choiceMetrics.totalHeight;
+}
+
+void StoryPlayer::drawTopBar(const dsn_device_info& dev, int barH) const {
+  const int w = dev.width;
+  const int barY = 8;
+
+  // Back arrow (top-left) — matches dessen screen standard
+  const int arrowX = kMarginX;
+  const int arrowMidY = barY + barH / 2;
+  dsn_line(arrowX, arrowMidY, arrowX + 12, arrowMidY - 9, 3, DSN_BLACK);
+  dsn_line(arrowX, arrowMidY, arrowX + 12, arrowMidY + 9, 3, DSN_BLACK);
+  dsn_line(arrowX + 2, arrowMidY, arrowX + 20, arrowMidY, 3, DSN_BLACK);
+  dsn_back_button(0, 0, kMarginX + 44, barY + barH);
+
+  // Story title
+  const std::string title = _meta.title[0] ? std::string(_meta.title) : std::string("eenk");
+  drawTextClamped(kMarginX + 32, barY, w - kMarginX * 2 - 84, barH, title,
+                  DSN_FONT_BODY, DSN_ALIGN_LEFT, DSN_TEXT_BOLD);
+
+  // Menu button (top-right: three horizontal bars)
+  const int menuW = 44;
+  const int menuX = w - kMarginX - menuW;
+  for (int i = -1; i <= 1; ++i) {
+    const int ly = arrowMidY + i * 7;
+    dsn_line(menuX + 12, ly, menuX + 32, ly, 2, DSN_BLACK);
+  }
+
+  // Hairline rule under bar
+  dsn_line(kMarginX, barY + barH, w - kMarginX, barY + barH, 1, DSN_LIGHT_GRAY);
+}
+
+void StoryPlayer::draw(const dsn_device_info& dev) {
+  const int w = dev.width;
+  const int h = dev.height;
+  const int bodyH = dsn_line_height(DSN_FONT_BODY);
+  const int smallH = dsn_line_height(DSN_FONT_SMALL);
+  const int barH = bodyH + 16;
+  const int vpTop = viewportTop();
+  const int vpBot = viewportBottom(dev);
+  const int vpH = std::max(1, vpBot - vpTop);
+  const int contentW = w - kMarginX * 2;
+  const int lh = narrativeLineHeight();
+
+  const int maxScroll = std::max(0, _totalContentH - vpH);
+  _scrollY = std::max(0, std::min(_scrollY, maxScroll));
+
+  _menuBtnRect = {w - kMarginX - 52, 0, 52 + kMarginX, 8 + barH};
+  _choiceHitRects.assign(_choiceLayouts.size(), {0, 0, 0, 0});
+
+  dsn_set_clip(0, 0, -1, -1);
+  dsn_clear();
+  drawTopBar(dev, barH);
+
+  // Clip narrative + choices cleanly to the reading viewport
+  dsn_set_clip(0, vpTop, w, vpH);
+
+  for (size_t i = 0; i < _lines.size(); ++i) {
+    const int lineY = vpTop + _lineOffsets[i] - _scrollY;
+    const VisualLine& vl = _lines[i];
+    if (lineY + vl.drawHeight <= vpTop) continue;
+    if (lineY >= vpBot) break;
+
+    if (vl.isImage) {
+      _media.draw(vl.imagePath.c_str(), kMarginX, lineY, contentW, vpTop, vpBot);
+    } else if (vl.isSeparator) {
+      if (lineY >= vpTop && lineY + vl.drawHeight <= vpBot) {
+        const int sy = lineY + vl.drawHeight / 2;
+        dsn_line(kMarginX + 40, sy, w - kMarginX - 40, sy, 1, DSN_LIGHT_GRAY);
+      }
+    } else {
+      // Never slice text lines horizontally across viewport edges.
+      if (lineY < vpTop || lineY + vl.drawHeight > vpBot) continue;
+      if (_font.isLoaded()) {
+        _font.drawRuns(kMarginX, lineY, contentW, vl.runs, DSN_BLACK);
+      } else {
+        std::string plain;
+        for (const auto& r : vl.runs) plain += r.text;
+        drawTextClamped(kMarginX, lineY, contentW, lh, plain, DSN_FONT_BODY, DSN_ALIGN_LEFT, 0);
+      }
+    }
+  }
+
+  // Draw choices below narrative
+  int cy = vpTop + _totalNarrativeH + _choiceMetrics.marginY - _scrollY;
+  for (size_t i = 0; i < _choiceLayouts.size(); ++i) {
+    const ChoiceLayout& cl = _choiceLayouts[i];
+    const bool isSel = (static_cast<int>(i) == _selectedChoice);
+    if (cy + cl.height > vpTop && cy < vpBot) {
+      if (isSel) {
+        dsn_fill_round(kMarginX, cy, contentW, cl.height, DSN_BLACK, 8, DSN_CORNERS_ALL);
+      } else {
+        dsn_stroke(kMarginX, cy, contentW, cl.height, DSN_BLACK, 1, 8, DSN_CORNERS_ALL);
+      }
+
+      const int textColor = isSel ? DSN_WHITE : DSN_BLACK;
+      const int textFlags = isSel ? DSN_TEXT_INVERTED : 0;
+      int ly = cy + kChoicePadY;
+      for (const auto& lineRuns : cl.lines) {
+        if (_font.isLoaded()) {
+          _font.drawRuns(kMarginX + kChoicePadX, ly, contentW - kChoicePadX * 2, lineRuns, textColor);
+        } else {
+          std::string plain;
+          for (const auto& r : lineRuns) plain += r.text;
+          drawTextClamped(kMarginX + kChoicePadX, ly, contentW - kChoicePadX * 2, lh,
+                          plain, DSN_FONT_BODY, DSN_ALIGN_LEFT, textFlags);
+        }
+        ly += lh;
+      }
+
+      // Record clipped hit rectangle for touch selection
+      const int hitTop = std::max(vpTop, cy);
+      const int hitBot = std::min(vpBot, cy + cl.height);
+      if (hitBot > hitTop) {
+        _choiceHitRects[i] = {kMarginX, hitTop, contentW, hitBot - hitTop};
+      }
+    }
+    cy += cl.height + kChoiceGap;
+  }
+
+  if (_storyEnded && _choices.empty()) {
+    const int endY = vpTop + _totalNarrativeH + 16 - _scrollY;
+    if (endY + bodyH > vpTop && endY < vpBot) {
+      drawTextClamped(kMarginX, endY, contentW, bodyH, "-- The End --",
+                      DSN_FONT_BODY, DSN_ALIGN_CENTER, DSN_TEXT_BOLD);
+    }
+  }
+
+  // Lift clip and draw footer line + button hints
+  dsn_set_clip(0, 0, -1, -1);
+  const int footerY = h - static_cast<int>(dev.hint_height) - smallH - 8;
+  char foot[96];
+  const int curPage = (maxScroll == 0) ? 1 : ((_scrollY + vpH - 1) / vpH + 1);
+  const int totPages = (maxScroll == 0) ? 1 : ((_totalContentH + vpH - 1) / vpH);
+  if (_scrollY < maxScroll) {
+    std::snprintf(foot, sizeof(foot), "Page %d / %d - More below", curPage, totPages);
+  } else if (!_choices.empty()) {
+    std::snprintf(foot, sizeof(foot), "Choice %d / %u", _selectedChoice + 1,
+                  static_cast<unsigned>(_choices.size()));
+  } else {
+    std::snprintf(foot, sizeof(foot), "Story ended - Press Confirm for menu");
+  }
+  drawTextClamped(kMarginX, footerY, contentW, smallH, foot, DSN_FONT_SMALL, DSN_ALIGN_CENTER, 0);
+
+  if (_scrollY < maxScroll) {
+    static const char kHintsMore[] = "Back\nNext Pg\nPrev\nNext";
+    dsn_button_hints(kHintsMore, static_cast<int>(sizeof(kHintsMore) - 1));
+  } else {
+    static const char kHintsChoose[] = "Back\nSelect\nPrev\nNext";
+    dsn_button_hints(kHintsChoose, static_cast<int>(sizeof(kHintsChoose) - 1));
+  }
+
+  dsn_refresh();
+}
+
+void StoryPlayer::pageForward(const dsn_device_info& dev) {
+  const int vpH = std::max(1, viewportBottom(dev) - viewportTop());
+  const int maxScroll = std::max(0, _totalContentH - vpH);
+  if (_scrollY >= maxScroll) return;
+
+  const int nextY = eenk::computeNextPageTop(
+      _scrollY, maxScroll, vpH, !_choices.empty(),
+      _lineMetrics, _lineOffsets, _choiceMetrics);
+  if (nextY > _scrollY) {
+    _pageHistory.push(_scrollY);
+    _scrollY = nextY;
+  }
+}
+
+void StoryPlayer::pageBackward(const dsn_device_info& dev) {
+  if (_scrollY <= 0) return;
+  int prevY = 0;
+  if (_pageHistory.pop(prevY)) {
+    _scrollY = prevY;
+    return;
+  }
+  const int vpH = std::max(1, viewportBottom(dev) - viewportTop());
+  _scrollY = eenk::computePrevPageTop(
+      _scrollY, vpH, !_choices.empty(),
+      _lineMetrics, _lineOffsets, _choiceMetrics);
+}
+
+void StoryPlayer::scrollToLatestTurn(const dsn_device_info& dev) {
+  _pageHistory.clear();
+  const int vpH = std::max(1, viewportBottom(dev) - viewportTop());
+  const int maxScroll = std::max(0, _totalContentH - vpH);
+  if (maxScroll <= 0) {
+    _scrollY = 0;
+    return;
+  }
+
+  int target = maxScroll;
+  for (size_t i = 0; i < _lines.size(); ++i) {
+    if (_lines[i].isSeparator) {
+      target = _lineOffsets[i];
+      break;
+    }
+  }
+  if (target > maxScroll) {
+    target = eenk::snapDownToLine(_lineOffsets, maxScroll);
+    if (target > _totalNarrativeH) target = maxScroll;
+  }
+  _scrollY = std::min(target, maxScroll);
+}
+
+void StoryPlayer::selectChoice(const dsn_device_info& dev, size_t idx) {
+  if (idx >= _choices.size()) return;
+
+  eenk::ChooseResult res = _runner.choose(idx);
+  if (!res.ok) return;
+  if (res.hasCheckpointTag) {
+    recordCheckpoint(res.checkpointTitle);
+  }
+
+  applyTurn(/*markPreviousOld=*/true);
+  saveProgress();
+  rebuildLayout(dev);
+  scrollToLatestTurn(dev);
+}
+
+bool StoryPlayer::runCheckpointPicker(const dsn_device_info& dev) {
+  std::vector<std::pair<size_t, std::string>> items;
+  if (_saveStore.hasUnnamedCheckpoint()) {
+    int idx = _saveStore.unnamedCheckpointIndex();
+    if (idx >= 0) items.push_back({static_cast<size_t>(idx), "Last Checkpoint"});
+  }
+  _saveStore.namedCheckpoints(items);
+  if (items.empty()) return false;
+
+  int sel = 0;
+  const int w = dev.width;
+  const int bodyH = dsn_line_height(DSN_FONT_BODY);
+  const int barH = bodyH + 16;
+  const int rowH = std::max(52, bodyH + 22);
+
+  auto drawPicker = [&]() {
+    dsn_set_clip(0, 0, -1, -1);
+    dsn_clear();
+    const int arrowMidY = 8 + barH / 2;
+    dsn_line(kMarginX, arrowMidY, kMarginX + 12, arrowMidY - 9, 3, DSN_BLACK);
+    dsn_line(kMarginX, arrowMidY, kMarginX + 12, arrowMidY + 9, 3, DSN_BLACK);
+    dsn_line(kMarginX + 2, arrowMidY, kMarginX + 20, arrowMidY, 3, DSN_BLACK);
+    dsn_back_button(0, 0, kMarginX + 44, 8 + barH);
+
+    drawTextClamped(kMarginX + 32, 8, w - kMarginX * 2 - 32, barH, "Checkpoints",
+                    DSN_FONT_BODY, DSN_ALIGN_LEFT, DSN_TEXT_BOLD);
+    dsn_line(kMarginX, 8 + barH, w - kMarginX, 8 + barH, 1, DSN_LIGHT_GRAY);
+
+    const int topY = 8 + barH + 16;
+    for (size_t i = 0; i < items.size(); ++i) {
+      const int y = topY + static_cast<int>(i) * (rowH + 10);
+      const bool isSel = (static_cast<int>(i) == sel);
+      if (isSel) {
+        dsn_fill_round(kMarginX, y, w - kMarginX * 2, rowH, DSN_BLACK, 8, DSN_CORNERS_ALL);
+      } else {
+        dsn_stroke(kMarginX, y, w - kMarginX * 2, rowH, DSN_BLACK, 1, 8, DSN_CORNERS_ALL);
+      }
+      drawTextClamped(kMarginX + 16, y, w - kMarginX * 2 - 32, rowH, items[i].second,
+                      DSN_FONT_BODY, DSN_ALIGN_LEFT, isSel ? DSN_TEXT_INVERTED : 0);
+    }
+
+    static const char kHints[] = "Back\nLoad\nUp\nDown";
+    dsn_button_hints(kHints, static_cast<int>(sizeof(kHints) - 1));
+    dsn_refresh();
+  };
+
+  drawPicker();
+  for (;;) {
+    const unsigned ev = dsn_wait_event();
+    const unsigned type = DSN_EV_TYPE(ev);
+    if (type == DSN_EV_BACK) return false;
+    if (type == DSN_EV_PREV && sel > 0) {
+      --sel;
+      drawPicker();
+    } else if (type == DSN_EV_NEXT && sel + 1 < static_cast<int>(items.size())) {
+      ++sel;
+      drawPicker();
+    } else if (type == DSN_EV_CONFIRM || type == DSN_EV_TAP) {
+      int pick = sel;
+      if (type == DSN_EV_TAP) {
+        const int ty = static_cast<int>(DSN_EV_Y(ev));
+        const int topY = 8 + barH + 16;
+        pick = -1;
+        for (size_t i = 0; i < items.size(); ++i) {
+          const int y = topY + static_cast<int>(i) * (rowH + 10);
+          if (ty >= y && ty < y + rowH) {
+            pick = static_cast<int>(i);
+            break;
+          }
+        }
+        if (pick < 0) continue;
+      }
+      std::vector<uint8_t> snap;
+      std::vector<eenk::Paragraph> hist;
+      if (_saveStore.loadCheckpointAndPrune(items[static_cast<size_t>(pick)].first, _fsOps, snap, hist) &&
+          _runner.loadSnapshot(snap.data(), snap.size())) {
+        _history.clear();
+        for (auto& p : hist) _history.push_back(std::move(p));
+        _runner.collectChoices(_choices);
+        _storyEnded = _choices.empty();
+        _selectedChoice = 0;
+        _scrollY = 0;
+        _pageHistory.clear();
+        saveProgress();
+        rebuildLayout(dev);
+        return true;
+      }
+      return false;
+    }
+  }
+}
+
+// Returns true if the player should exit back to the Library.
+bool StoryPlayer::runStoryMenu(const dsn_device_info& dev) {
+  std::vector<std::string> options;
+  options.push_back("Resume Story");
+  const bool hasCps = _saveStore.hasUnnamedCheckpoint() || _saveStore.hasNamedCheckpoints();
+  if (hasCps) options.push_back("Load Checkpoint");
+  options.push_back("Restart Story");
+  options.push_back("Back to Library");
+
+  int sel = 0;
+  const int w = dev.width;
+  const int bodyH = dsn_line_height(DSN_FONT_BODY);
+  const int barH = bodyH + 16;
+  const int rowH = std::max(52, bodyH + 22);
+
+  auto drawMenu = [&]() {
+    dsn_set_clip(0, 0, -1, -1);
+    dsn_clear();
+    const int arrowMidY = 8 + barH / 2;
+    dsn_line(kMarginX, arrowMidY, kMarginX + 12, arrowMidY - 9, 3, DSN_BLACK);
+    dsn_line(kMarginX, arrowMidY, kMarginX + 12, arrowMidY + 9, 3, DSN_BLACK);
+    dsn_line(kMarginX + 2, arrowMidY, kMarginX + 20, arrowMidY, 3, DSN_BLACK);
+    dsn_back_button(0, 0, kMarginX + 44, 8 + barH);
+
+    drawTextClamped(kMarginX + 32, 8, w - kMarginX * 2 - 32, barH, "Story Menu",
+                    DSN_FONT_BODY, DSN_ALIGN_LEFT, DSN_TEXT_BOLD);
+    dsn_line(kMarginX, 8 + barH, w - kMarginX, 8 + barH, 1, DSN_LIGHT_GRAY);
+
+    const int topY = 8 + barH + 16;
+    for (size_t i = 0; i < options.size(); ++i) {
+      const int y = topY + static_cast<int>(i) * (rowH + 10);
+      const bool isSel = (static_cast<int>(i) == sel);
+      if (isSel) {
+        dsn_fill_round(kMarginX, y, w - kMarginX * 2, rowH, DSN_BLACK, 8, DSN_CORNERS_ALL);
+      } else {
+        dsn_stroke(kMarginX, y, w - kMarginX * 2, rowH, DSN_BLACK, 1, 8, DSN_CORNERS_ALL);
+      }
+      drawTextClamped(kMarginX + 16, y, w - kMarginX * 2 - 32, rowH, options[i],
+                      DSN_FONT_BODY, DSN_ALIGN_LEFT, isSel ? DSN_TEXT_INVERTED : 0);
+    }
+
+    static const char kHints[] = "Resume\nSelect\nUp\nDown";
+    dsn_button_hints(kHints, static_cast<int>(sizeof(kHints) - 1));
+    dsn_refresh();
+  };
+
+  drawMenu();
+  for (;;) {
+    const unsigned ev = dsn_wait_event();
+    const unsigned type = DSN_EV_TYPE(ev);
+    if (type == DSN_EV_BACK) return false;
+    if (type == DSN_EV_PREV && sel > 0) {
+      --sel;
+      drawMenu();
+    } else if (type == DSN_EV_NEXT && sel + 1 < static_cast<int>(options.size())) {
+      ++sel;
+      drawMenu();
+    } else if (type == DSN_EV_CONFIRM || type == DSN_EV_TAP) {
+      int pick = sel;
+      if (type == DSN_EV_TAP) {
+        const int ty = static_cast<int>(DSN_EV_Y(ev));
+        const int topY = 8 + barH + 16;
+        pick = -1;
+        for (size_t i = 0; i < options.size(); ++i) {
+          const int y = topY + static_cast<int>(i) * (rowH + 10);
+          if (ty >= y && ty < y + rowH) {
+            pick = static_cast<int>(i);
+            break;
+          }
+        }
+        if (pick < 0) continue;
+      }
+
+      const std::string& chosen = options[static_cast<size_t>(pick)];
+      if (chosen == "Resume Story") return false;
+      if (chosen == "Load Checkpoint") {
+        if (runCheckpointPicker(dev)) return false;
+        drawMenu();
+      } else if (chosen == "Restart Story") {
+        _saveStore.clearAll(_fsOps);
+        startFresh();
+        rebuildLayout(dev);
+        return false;
+      } else if (chosen == "Back to Library") {
+        saveProgress();
+        return true;
+      }
+    }
+  }
+}
+
+bool StoryPlayer::run(const dsn_device_info& dev, const std::string& storyBinPath) {
+  if (!loadStory(storyBinPath)) {
+    dsn_set_clip(0, 0, -1, -1);
+    dsn_clear();
+    const int bodyH = dsn_line_height(DSN_FONT_BODY);
+    drawTextClamped(kMarginX, dev.height / 2 - bodyH, dev.width - kMarginX * 2, bodyH,
+                    _errorMsg.empty() ? "Failed to open story" : _errorMsg,
+                    DSN_FONT_BODY, DSN_ALIGN_CENTER, DSN_TEXT_BOLD);
+    dsn_refresh();
+    dsn_wait_event();
+    return false;
+  }
+
+  rebuildLayout(dev);
+  scrollToLatestTurn(dev);
+  draw(dev);
+
+  for (;;) {
+    const unsigned ev = dsn_wait_event();
+    const unsigned type = DSN_EV_TYPE(ev);
+    const bool sideways = (ev & DSN_EV_SIDEWAYS) != 0;
+    const bool held = (ev & DSN_EV_HELD) != 0;
+
+    if (type == DSN_EV_BACK) {
+      saveProgress();
+      return true;
+    }
+
+    const int vpH = std::max(1, viewportBottom(dev) - viewportTop());
+    const int maxScroll = std::max(0, _totalContentH - vpH);
+    const bool atBottom = (_scrollY >= maxScroll);
+
+    if (type == DSN_EV_CONFIRM && held) {
+      if (runStoryMenu(dev)) return true;
+      draw(dev);
+      continue;
+    }
+
+    switch (type) {
+      case DSN_EV_SWIPE_UP:
+      case DSN_EV_SWIPE_LEFT:
+        pageForward(dev);
+        draw(dev);
+        break;
+
+      case DSN_EV_SWIPE_DOWN:
+      case DSN_EV_SWIPE_RIGHT:
+        pageBackward(dev);
+        draw(dev);
+        break;
+
+      case DSN_EV_PREV:
+        if (sideways || !atBottom || _choices.empty()) {
+          pageBackward(dev);
+        } else if (_selectedChoice > 0) {
+          --_selectedChoice;
+        } else {
+          pageBackward(dev);
+        }
+        draw(dev);
+        break;
+
+      case DSN_EV_NEXT:
+        if (sideways || !atBottom || _choices.empty()) {
+          pageForward(dev);
+        } else if (_selectedChoice + 1 < static_cast<int>(_choices.size())) {
+          ++_selectedChoice;
+        }
+        draw(dev);
+        break;
+
+      case DSN_EV_CONFIRM:
+        if (!atBottom) {
+          pageForward(dev);
+          draw(dev);
+        } else if (!_choices.empty()) {
+          selectChoice(dev, static_cast<size_t>(_selectedChoice));
+          draw(dev);
+        } else {
+          if (runStoryMenu(dev)) return true;
+          draw(dev);
+        }
+        break;
+
+      case DSN_EV_TAP: {
+        const int tx = static_cast<int>(DSN_EV_X(ev));
+        const int ty = static_cast<int>(DSN_EV_Y(ev));
+
+        if (hitContains(tx, ty, _menuBtnRect.x, _menuBtnRect.y, _menuBtnRect.w, _menuBtnRect.h)) {
+          if (runStoryMenu(dev)) return true;
+          draw(dev);
+          break;
+        }
+
+        // Check visible choices first
+        bool picked = false;
+        for (size_t i = 0; i < _choiceHitRects.size(); ++i) {
+          const RectHit& r = _choiceHitRects[i];
+          if (hitContains(tx, ty, r.x, r.y, r.w, r.h)) {
+            selectChoice(dev, i);
+            draw(dev);
+            picked = true;
+            break;
+          }
+        }
+        if (picked) break;
+
+        // Tap left third = previous page; tap right two-thirds = next page
+        if (ty >= viewportTop() && ty < viewportBottom(dev)) {
+          if (tx < static_cast<int>(dev.width) / 3) {
+            pageBackward(dev);
+          } else {
+            pageForward(dev);
+          }
+          draw(dev);
+        }
+        break;
+      }
+
+      case DSN_EV_LONG_PRESS:
+        if (runStoryMenu(dev)) return true;
+        draw(dev);
+        break;
+
+      default:
+        break;
+    }
+  }
+}
+
+}  // namespace eenk_dsn
