@@ -245,13 +245,16 @@ inline void ensureHalftoneBackdrop(ModalBounds& bounds, int w, int h) {
       const int barH = bodyH + 16;
       const int topH = std::max(bounds.topBarH, 8 + barH + 1);
       bounds.topBarH = topH;
-      // Crisp solid black eenk menu status bar with title (left) and battery (right).
+      // Crisp solid black eenk menu status bar: title aligned pixel-for-pixel
+      // with the Story/Library header (x = kGutter + 32, y = 8, h = barH) and
+      // white-on-black battery widget on the right.
       dsn_fill(0, 0, w, topH, DSN_BLACK);
-      const int battW = drawBatteryWidget(w - kGutter, 0, topH, /*inverted=*/true);
-      const int titleMaxW = std::max(40, w - kGutter * 2 - battW - (battW > 0 ? 12 : 0));
+      const int battW = drawBatteryWidget(w - kGutter, 8, barH, /*inverted=*/true);
+      const int titleX = kGutter + 32;
+      const int titleMaxW = std::max(40, (w - kGutter - battW - (battW > 0 ? 12 : 0)) - titleX);
       const int tlen = std::min(199, static_cast<int>(std::strlen(bounds.topBarTitle)));
       if (tlen > 0) {
-        dsn_text_box(kGutter, 0, titleMaxW, topH, bounds.topBarTitle, tlen,
+        dsn_text_box(titleX, 8, titleMaxW, barH, bounds.topBarTitle, tlen,
                      DSN_FONT_BODY, DSN_ALIGN_LEFT, 1, DSN_TEXT_BOLD | DSN_TEXT_INVERTED);
       }
       drawHalftoneBackdrop(w, h, topH);
@@ -299,9 +302,11 @@ inline ModalRect drawCenteredModalFrame(const dsn_device_info& dev, int baseW, i
 
   int dlgW = roundUpEven(std::max(baseW, bounds.minW));
   if (dlgW > maxW) dlgW = maxW;
-  // +2px below black header bar keeps row 0 visually separated when selected.
-  constexpr int kHeaderGap = 2;
-  int dlgH = roundUpEven(std::max(hdrH + kHeaderGap + contentH + kModalBorder, bounds.minH));
+  // 8px white gap below the black title bar (and matching bottom padding) keeps
+  // selected rows cleanly framed without a thin hairline.
+  constexpr int kHeaderGap = 8;
+  constexpr int kFooterGap = 8;
+  int dlgH = roundUpEven(std::max(hdrH + kHeaderGap + contentH + kFooterGap + kModalBorder, bounds.minH));
   if (dlgH > maxH) dlgH = maxH;
 
   bounds.minW = std::max(bounds.minW, dlgW);

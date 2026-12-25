@@ -97,12 +97,9 @@ bool EpdFontFace::load(const char* path, uint8_t twoBitThreshold) {
     _intervals[i].offset = readU32LE(p + 8);
   }
 
-  // First pass: parse glyph metrics and compute total unpacked 1-bit bitmap size.
+  // Parse glyph metrics only; bitmaps are unpacked lazily on first draw so
+  // large Unicode fonts (897 glyphs/face) load near-instantly in the VM.
   _glyphs.resize(glyphCount);
-  std::vector<uint32_t> srcOffsets(glyphCount);
-  std::vector<uint16_t> srcLengths(glyphCount);
-  size_t totalUnpackedBytes = 0;
-
   for (uint32_t i = 0; i < glyphCount; ++i) {
     const uint8_t* p = raw.data() + glyphsOff + static_cast<size_t>(i) * kGlyphBinarySize;
     Glyph& g = _glyphs[i];
@@ -112,52 +109,16 @@ bool EpdFontFace::load(const char* path, uint8_t twoBitThreshold) {
     g.stride = static_cast<uint8_t>((g.width + 7u) / 8u);
     g.left = readI16LE(p + 4);
     g.top = readI16LE(p + 6);
-    srcLengths[i] = readU16LE(p + 8);
-    srcOffsets[i] = readU32LE(p + 10);
-    g.offset = static_cast<uint32_t>(totalUnpackedBytes);
-    totalUnpackedBytes += static_cast<size_t>(g.stride) * g.height;
+    g.srcLength = readU16LE(p + 8);
+    g.srcOffset = readU32LE(p + 10);
+    g.offset = kNotUnpacked;
   }
 
-  // Pre-unpack every glyph into a row-aligned 1-bit MSB-first bitmap so page
-  // blitting only does fast byte-level shift-and-OR loops inside the VM.
-  _bitmap1b.assign(totalUnpackedBytes, 0);
-  const uint8_t* srcBitmap = raw.data() + bitmapOff;
-  const uint8_t thresh = twoBitThreshold < 1 ? 1 : (twoBitThreshold > 3 ? 3 : twoBitThreshold);
-
-  for (uint32_t i = 0; i < glyphCount; ++i) {
-    const Glyph& g = _glyphs[i];
-    if (g.width == 0 || g.height == 0 || srcLengths[i] == 0) continue;
-    const uint32_t sOff = srcOffsets[i];
-    if (sOff >= bitmapSize) continue;
-    const uint8_t* src = srcBitmap + sOff;
-    const uint32_t maxSrcBytes = bitmapSize - sOff;
-    uint8_t* dst = _bitmap1b.data() + g.offset;
-
-    for (int gy = 0; gy < g.height; ++gy) {
-      uint8_t* dstRow = dst + gy * g.stride;
-      const int rowPixelBase = gy * g.width;
-      for (int gx = 0; gx < g.width; ++gx) {
-        const int pixPos = rowPixelBase + gx;
-        bool ink = false;
-        if (is2Bit) {
-          const uint32_t byteIdx = static_cast<uint32_t>(pixPos >> 2);
-          if (byteIdx < maxSrcBytes) {
-            const uint8_t shift = static_cast<uint8_t>((3 - (pixPos & 3)) * 2);
-            const uint8_t level = (src[byteIdx] >> shift) & 0x3u;
-            ink = (level >= thresh);
-          }
-        } else {
-          const uint32_t byteIdx = static_cast<uint32_t>(pixPos >> 3);
-          if (byteIdx < maxSrcBytes) {
-            ink = ((src[byteIdx] >> (7 - (pixPos & 7))) & 1u) != 0;
-          }
-        }
-        if (ink) {
-          dstRow[gx >> 3] |= static_cast<uint8_t>(0x80u >> (gx & 7));
-        }
-      }
-    }
-  }
+  _is2Bit = is2Bit;
+  _threshold = twoBitThreshold < 1 ? 1 : (twoBitThreshold > 3 ? 3 : twoBitThreshold);
+  _rawBitmap.assign(raw.data() + bitmapOff, raw.data() + bitmapOff + bitmapSize);
+  _bitmap1b.clear();
+  _bitmap1b.reserve(8192);
 
   // Populate O(1) ASCII lookup cache and measure actual rendered glyph vertical bounds.
   for (int c = 0; c < kAsciiCount; ++c) {
@@ -204,12 +165,58 @@ bool EpdFontFace::load(const char* path, uint8_t twoBitThreshold) {
 void EpdFontFace::unload() {
   std::vector<Interval>().swap(_intervals);
   std::vector<Glyph>().swap(_glyphs);
+  std::vector<uint8_t>().swap(_rawBitmap);
   std::vector<uint8_t>().swap(_bitmap1b);
+  _is2Bit = false;
   for (int i = 0; i < kAsciiCount; ++i) _asciiLut[i] = -1;
   _asciiMaxTop = 0;
   _asciiMinBot = 0;
   _allMaxTop = 0;
   _allMinBot = 0;
+}
+
+const uint8_t* EpdFontFace::glyphBitmap(const Glyph& g) const {
+  if (g.width == 0 || g.height == 0 || g.stride == 0 || g.srcLength == 0) return nullptr;
+  if (g.offset != kNotUnpacked) {
+    return _bitmap1b.data() + g.offset;
+  }
+  if (g.srcOffset >= _rawBitmap.size()) return nullptr;
+
+  const size_t outBytes = static_cast<size_t>(g.stride) * static_cast<size_t>(g.height);
+  const size_t baseOff = _bitmap1b.size();
+  _bitmap1b.resize(baseOff + outBytes, 0);
+
+  const uint8_t* src = _rawBitmap.data() + g.srcOffset;
+  const uint32_t maxSrcBytes = static_cast<uint32_t>(_rawBitmap.size() - g.srcOffset);
+  uint8_t* dst = _bitmap1b.data() + baseOff;
+
+  for (int gy = 0; gy < g.height; ++gy) {
+    uint8_t* dstRow = dst + gy * g.stride;
+    const int rowPixelBase = gy * g.width;
+    for (int gx = 0; gx < g.width; ++gx) {
+      const int pixPos = rowPixelBase + gx;
+      bool ink = false;
+      if (_is2Bit) {
+        const uint32_t byteIdx = static_cast<uint32_t>(pixPos >> 2);
+        if (byteIdx < maxSrcBytes) {
+          const uint8_t shift = static_cast<uint8_t>((3 - (pixPos & 3)) * 2);
+          const uint8_t level = (src[byteIdx] >> shift) & 0x3u;
+          ink = (level >= _threshold);
+        }
+      } else {
+        const uint32_t byteIdx = static_cast<uint32_t>(pixPos >> 3);
+        if (byteIdx < maxSrcBytes) {
+          ink = ((src[byteIdx] >> (7 - (pixPos & 7))) & 1u) != 0;
+        }
+      }
+      if (ink) {
+        dstRow[gx >> 3] |= static_cast<uint8_t>(0x80u >> (gx & 7));
+      }
+    }
+  }
+
+  g.offset = static_cast<uint32_t>(baseOff);
+  return _bitmap1b.data() + g.offset;
 }
 
 const EpdFontFace::Glyph* EpdFontFace::findGlyph(uint32_t cp) const {
@@ -459,7 +466,8 @@ void EpdFontFamilyBlitter::blitGlyphToCanvas(const EpdFontFace& face, const EpdF
 
   const int logLeft = cursorX + g.left;
   const int logTop = baselineY - g.top;
-  const uint8_t* srcBase = face.bitmapData() + g.offset;
+  const uint8_t* srcBase = face.glyphBitmap(g);
+  if (!srcBase) return;
 
   const int gyStart = std::max(0, -logTop);
   const int gyEnd = std::min(static_cast<int>(g.height), canvasH - logTop);

@@ -1593,10 +1593,10 @@ bool StoryPlayer::runStoryMenu(const dsn_device_info& dev) {
   if (_saveStore.hasNamedCheckpoints()) {
     addOption("Rewind to...", MenuAction::RewindNamed);
   }
+  addOption("Restart Story", MenuAction::Restart);
   if (_settings) {
     addOption("Settings", MenuAction::Settings);
   }
-  addOption("Restart Story", MenuAction::Restart);
   addOption("Back to Library", MenuAction::BackToLibrary);
 
   int sel = 0;
@@ -1614,15 +1614,6 @@ bool StoryPlayer::runStoryMenu(const dsn_device_info& dev) {
   bounds.topBarH = 8 + (bodyH + 16) + 1;
   bounds.topBarTitle = menuHeaderTitle.c_str();
   neu::ModalRect modal{};
-  bool fontChanged = false;
-
-  auto applyFontChangeIfNeeded = [&]() {
-    if (!fontChanged) return;
-    invalidateWrapCache();
-    rebuildLayout(dev);
-    _scrollY = std::max(0, std::min(_scrollY, maxScrollY(dev)));
-    fontChanged = false;
-  };
 
   auto drawMenu = [&]() {
     modal = neu::drawCenteredModalFrame(dev, baseW, contentH, bounds, "Story Menu");
@@ -1649,7 +1640,6 @@ bool StoryPlayer::runStoryMenu(const dsn_device_info& dev) {
     const unsigned ev = dsn_wait_event();
     const unsigned type = DSN_EV_TYPE(ev);
     if (type == DSN_EV_BACK) {
-      applyFontChangeIfNeeded();
       return false;
     }
     if (type == DSN_EV_PREV && sel > 0) {
@@ -1664,7 +1654,6 @@ bool StoryPlayer::runStoryMenu(const dsn_device_info& dev) {
         const int tx = static_cast<int>(DSN_EV_X(ev));
         const int ty = static_cast<int>(DSN_EV_Y(ev));
         if (!modal.contains(tx, ty)) {
-          applyFontChangeIfNeeded();
           return false;
         }
         pick = -1;
@@ -1681,7 +1670,6 @@ bool StoryPlayer::runStoryMenu(const dsn_device_info& dev) {
 
       switch (actions[static_cast<size_t>(pick)]) {
         case MenuAction::Resume:
-          applyFontChangeIfNeeded();
           return false;
 
         case MenuAction::RewindLast: {
@@ -1691,7 +1679,6 @@ bool StoryPlayer::runStoryMenu(const dsn_device_info& dev) {
                   "Rewind", bounds)) {
             const int cpIdx = _saveStore.unnamedCheckpointIndex();
             if (cpIdx >= 0 && restoreCheckpointByIndex(dev, static_cast<size_t>(cpIdx))) {
-              fontChanged = false;
               return false;
             }
           }
@@ -1701,16 +1688,19 @@ bool StoryPlayer::runStoryMenu(const dsn_device_info& dev) {
 
         case MenuAction::RewindNamed:
           if (runChapterPicker(dev, bounds)) {
-            fontChanged = false;
             return false;
           }
           drawMenu();
           break;
 
         case MenuAction::Settings:
-          if (_settings && runSettingsModal(dev, *_settings, bounds)) {
-            loadStoryFont();
-            fontChanged = true;
+          if (_settings && runSettingsModal(dev, *_settings, bounds, [&]() {
+                loadStoryFont();
+                invalidateWrapCache();
+                rebuildLayout(dev);
+                _scrollY = std::max(0, std::min(_scrollY, maxScrollY(dev)));
+              })) {
+            return false;  // Dismiss modal immediately so the new font is visible
           }
           drawMenu();
           break;
@@ -1724,7 +1714,6 @@ bool StoryPlayer::runStoryMenu(const dsn_device_info& dev) {
             startFresh();
             rebuildLayout(dev);
             scrollToLatestTurn(dev, /*showChoices=*/false);
-            fontChanged = false;
             return false;
           }
           drawMenu();

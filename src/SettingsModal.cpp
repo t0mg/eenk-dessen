@@ -22,22 +22,23 @@ void drawTextSingle(int x, int y, int w, int h, const char* s, int font, int ali
 }  // namespace
 
 bool runSettingsModal(const dsn_device_info& dev, AppSettings& settings,
-                      neu::ModalBounds& bounds) {
+                      neu::ModalBounds& bounds,
+                      const std::function<void()>& onApply) {
   const bool hasSerif = AppSettings::hasSerifFont();
 
   enum class SettingId {
-    CustomFonts,
+    UseStoryFont,
     DefaultFont,
   };
 
   std::vector<SettingId> ids;
-  ids.push_back(SettingId::CustomFonts);
+  ids.push_back(SettingId::UseStoryFont);
   if (hasSerif) {
     ids.push_back(SettingId::DefaultFont);
   }
 
   const int bodyH = dsn_line_height(DSN_FONT_BODY);
-  const int rowH = std::max(56, bodyH + 24);
+  const int rowH = std::max(54, bodyH + 22);
   const int baseW = std::min(static_cast<int>(dev.width) - neu::kGutter * 2 - neu::kModalShadow, 400);
   const int contentH = static_cast<int>(ids.size()) * rowH;
 
@@ -59,9 +60,9 @@ bool runSettingsModal(const dsn_device_info& dev, AppSettings& settings,
       const char* label = "";
       const char* value = "";
       switch (ids[i]) {
-        case SettingId::CustomFonts:
-          label = "Custom fonts";
-          value = settings.customFonts ? "On" : "Off";
+        case SettingId::UseStoryFont:
+          label = "Use story font";
+          value = settings.customFonts ? "Yes" : "No";
           break;
         case SettingId::DefaultFont:
           label = "Default font";
@@ -71,7 +72,7 @@ bool runSettingsModal(const dsn_device_info& dev, AppSettings& settings,
 
       const int flags = isSel ? (DSN_TEXT_BOLD | DSN_TEXT_INVERTED) : 0;
       const int valFlags = DSN_TEXT_BOLD | (isSel ? DSN_TEXT_INVERTED : 0);
-      const int valW = 92;
+      const int valW = 84;
       drawTextSingle(modal.innerX + 32, y, modal.innerW - 44 - valW, rowH,
                      label, DSN_FONT_BODY, DSN_ALIGN_LEFT, flags);
       drawTextSingle(modal.innerX + modal.innerW - 14 - valW, y, valW, rowH,
@@ -80,6 +81,14 @@ bool runSettingsModal(const dsn_device_info& dev, AppSettings& settings,
 
     static const char kHints[] = "Back\nToggle\nUp\nDown";
     dsn_button_hints(kHints, static_cast<int>(sizeof(kHints) - 1));
+    dsn_refresh();
+  };
+
+  auto drawApplying = [&]() {
+    modal = neu::drawCenteredModalFrame(dev, baseW, contentH, bounds, "Settings");
+    const int bodyAreaH = std::max(bodyH, (modal.y + modal.h - neu::kModalBorder) - modal.innerY);
+    drawTextSingle(modal.innerX + 16, modal.innerY, modal.innerW - 32, bodyAreaH,
+                   "Loading font...", DSN_FONT_BODY, DSN_ALIGN_CENTER, 0);
     dsn_refresh();
   };
 
@@ -116,7 +125,7 @@ bool runSettingsModal(const dsn_device_info& dev, AppSettings& settings,
       }
 
       switch (ids[static_cast<size_t>(pick)]) {
-        case SettingId::CustomFonts:
+        case SettingId::UseStoryFont:
           settings.customFonts = !settings.customFonts;
           break;
         case SettingId::DefaultFont:
@@ -127,6 +136,12 @@ bool runSettingsModal(const dsn_device_info& dev, AppSettings& settings,
       }
       settings.save();
       changed = true;
+
+      if (onApply) {
+        drawApplying();
+        onApply();
+        return true;  // Auto-dismiss modal so user immediately sees the new font
+      }
       drawModal();
     }
   }

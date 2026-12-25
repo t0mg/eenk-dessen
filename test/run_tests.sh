@@ -173,31 +173,49 @@ if [[ -f "$ROOT/test/fixtures/long_turn_demo/story.bin" ]]; then
 fi
 
 if [[ -f "$STAGING/stories/love/story.bin" ]]; then
-  # 9. Verify bundled Literata serif font (serif-small), halftoned centered Story Menu,
-  #    Settings modal persistence, and non-shrinking submenu geometry.
-  echo "[test 9] Bundled Literata serif + halftoned centered modals + Settings..."
+  # 9. Verify bundled Literata serif font (serif-small), halftoned centered modals,
+  #    Library Menu -> About & Help (QR code + URL) + Settings, and Story Menu ->
+  #    Settings ("Loading font..." + auto-dismiss + live font switch).
+  echo "[test 9] Bundled Literata serif + halftoned modals + Help QR + Settings..."
   SET_STG="$STAGING/set_test"
   rm -rf "$SET_STG" && mkdir -p "$SET_STG/stories/love" "$SET_STG/app/fonts"
   cp "$STAGING/stories/love"/* "$SET_STG/stories/love/"
   cp "$ROOT/assets/fonts"/*.epdfont "$SET_STG/app/fonts/"
 
-  # Open Love (has font='serif-small') -> long-press Confirm (C) opens halftoned STORY MENU
-  # -> down to Settings (n) -> Confirm opens SETTINGS -> toggle Custom fonts Off (c)
-  # -> down to Default font (n) -> toggle Serif (c) -> Back to Story Menu (b) -> Back to story (b)
-  out="$(printf "cCnccncbb" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
+  # 9a. Library Menu (C) -> About & Help (nc) -> Back (b) -> Settings (pc) ->
+  #     toggle Default font to Serif (nc) -> Back (b) -> Back to Library (b) -> Exit (b)
+  lib_out="$(printf "Cncbpcncbbb" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
+    DESSEN_TRACE=detail DESSEN_FS_ROOT="$SET_STG" "$RUNNER" "$APP")"
+  echo "$lib_out" | grep -q "ABOUT & HELP" || { echo "FAIL: missing About & Help modal"; exit 1; }
+  echo "$lib_out" | grep -q "https://t0mg.github.io/eenk/" || { echo "FAIL: missing eenk URL in Help"; exit 1; }
+  echo "$lib_out" | grep -q "src 29x29" || { echo "FAIL: missing 29x29 QR code bitmap in Help"; exit 1; }
+  echo "$lib_out" | grep -q "Use story font" || { echo "FAIL: missing 'Use story font' setting"; exit 1; }
+  echo "$lib_out" | grep -q "CHRG 72%" || { echo "FAIL: missing battery widget in Library Menu top bar"; exit 1; }
+
+  # Verify Library main screen does NOT show battery widget on its top bar
+  lib_plain="$(printf "b" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
+    DESSEN_FS_ROOT="$SET_STG" "$RUNNER" "$APP")"
+  if echo "$lib_plain" | grep -q "CHRG 72%"; then
+    echo "FAIL: battery widget should not appear on main Library top bar"
+    exit 1
+  fi
+
+  # 9b. Open Love (font='serif-small', default_font=serif) -> long-press Confirm (C) opens STORY MENU
+  #     -> Restart Story (n) -> Settings (n) -> Confirm (c) -> toggle Use story font No (c)
+  #     -> shows "Loading font...", auto-dismisses modal, live-switches to 'serif'!
+  rm -f "$SET_STG/app/eenk.log"
+  out="$(printf "cCnncc" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
     DESSEN_TRACE=detail DESSEN_FS_ROOT="$SET_STG" "$RUNNER" "$APP")"
   echo "$out" | grep -q "STORY MENU" || { echo "FAIL: missing centered STORY MENU title"; exit 1; }
   echo "$out" | grep -q "SETTINGS" || { echo "FAIL: missing SETTINGS modal"; exit 1; }
-  echo "$out" | grep -q "Custom fonts" || { echo "FAIL: missing Custom fonts setting"; exit 1; }
-  echo "$out" | grep -q "Default font" || { echo "FAIL: missing Default font setting"; exit 1; }
+  echo "$out" | grep -q "Loading font\.\.\." || { echo "FAIL: missing 'Loading font...' message on font switch"; exit 1; }
+  echo "$out" | grep -q "CHRG 72%" || { echo "FAIL: missing battery widget in Story Menu top bar"; exit 1; }
   # Halftone backdrop must be drawn exactly once per modal session (24 strips of <=32px below top status bar)
   ht_count="$(echo "$out" | grep -c "bitmap 0,.* 480x.* m0 c1" || true)"
   if [[ "$ht_count" -lt 20 || "$ht_count" -gt 26 ]]; then
     echo "FAIL: expected 20..26 halftone white backdrop strips (once per modal session), got $ht_count"
     exit 1
   fi
-  echo "$out" | grep -q "CHRG 72%" || { echo "FAIL: missing battery widget in menu top bar"; exit 1; }
-  # Verify settings persisted to settings.ini and live font switch took effect
   [[ -f "$SET_STG/app/settings.ini" ]] || { echo "FAIL: settings.ini not saved"; exit 1; }
   grep -q "custom_fonts=0" "$SET_STG/app/settings.ini" || { echo "FAIL: custom_fonts=0 not persisted"; exit 1; }
   grep -q "default_font=serif" "$SET_STG/app/settings.ini" || { echo "FAIL: default_font=serif not persisted"; exit 1; }

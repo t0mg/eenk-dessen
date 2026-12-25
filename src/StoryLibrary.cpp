@@ -1,5 +1,6 @@
 #include "StoryLibrary.h"
 #include "DessenFs.h"
+#include "HelpModal.h"
 #include "NeuUi.h"
 #include "PerfLog.h"
 #include "SettingsModal.h"
@@ -327,7 +328,8 @@ void StoryLibrary::draw(const dsn_device_info& dev, int selected, int pageOffset
   dsn_clear();
 
   // Top bar (dessen screen standard): back arrow (exit to launcher on touch),
-  // bold title, story/page counter, battery widget, Settings menu icon (≡), solid black rule.
+  // bold title, story/page counter, menu icon (≡), solid black rule.
+  // Battery widget is shown only when the menu modal is open.
   neu::drawBackArrow(neu::kGutter, 8, barH);
 
   const int perPage = rowsPerPage(dev);
@@ -345,9 +347,8 @@ void StoryLibrary::draw(const dsn_device_info& dev, int selected, int pageOffset
   }
   const int menuIconX = w - neu::kGutter - 22;
   neu::drawMenuIcon(menuIconX, 8, barH);
-  const int battW = neu::drawBatteryWidget(menuIconX - 14, 8, barH, /*inverted=*/false);
-  const int countRightX = menuIconX - 14 - (battW > 0 ? battW + 14 : 0);
-  const int countW = 84;
+  const int countRightX = menuIconX - 14;
+  const int countW = 104;
   drawTextClamped(countRightX - countW, 8, countW, barH, rightBuf,
                   DSN_FONT_SMALL, DSN_ALIGN_RIGHT, 0);
   const int titleMaxW = std::max(60, (countRightX - countW - 8) - (neu::kGutter + 32));
@@ -405,19 +406,28 @@ void StoryLibrary::draw(const dsn_device_info& dev, int selected, int pageOffset
       if (textW <= 16) continue;
 
       const bool hasAuthor = !e.author.empty();
-      const int maxTitleLines = (inH >= bodyH * 3 + smallH + 20) ? 3 : 2;
+      const int lineGap = 2;
+      const int statusH = std::max(smallH, 16);
+      int metaH = 0;
+      if (hasAuthor) metaH += 4 + smallH;
+      if (e.hasSave) metaH += 6 + statusH;
+      // Reserve exact vertical budget for author + "In progress" so long titles
+      // clamp cleanly to 2 lines (with ellipsis) instead of overflowing the card.
+      const int availTitleH = inH - 12 - metaH;
+      const int maxTitleLines =
+          std::max(1, std::min(3, (availTitleH + lineGap) / (bodyH + lineGap)));
       const auto titleLines =
           wrapTitleLines(e.title, textW, DSN_FONT_BODY, DSN_TEXT_BOLD, maxTitleLines);
 
-      const int lineGap = 2;
-      int blockH = static_cast<int>(titleLines.size()) * (bodyH + lineGap);
+      int blockH = static_cast<int>(titleLines.size()) * (bodyH + lineGap) - lineGap;
       if (hasAuthor) blockH += 4 + smallH;
-      if (e.hasSave) blockH += 6 + std::max(smallH, 16);
+      if (e.hasSave) blockH += 6 + statusH;
 
       int ty = inY + std::max(6, (inH - blockH) / 2);
-      for (const auto& tl : titleLines) {
-        drawTextClamped(textX, ty, textW, bodyH, tl, DSN_FONT_BODY, DSN_ALIGN_LEFT, DSN_TEXT_BOLD);
-        ty += bodyH + lineGap;
+      for (size_t li = 0; li < titleLines.size(); ++li) {
+        drawTextClamped(textX, ty, textW, bodyH, titleLines[li],
+                        DSN_FONT_BODY, DSN_ALIGN_LEFT, DSN_TEXT_BOLD);
+        ty += bodyH + (li + 1 < titleLines.size() ? lineGap : 0);
       }
 
       if (hasAuthor) {
@@ -428,7 +438,6 @@ void StoryLibrary::draw(const dsn_device_info& dev, int selected, int pageOffset
 
       if (e.hasSave) {
         ty += 6;
-        const int statusH = std::max(smallH, 16);
         neu::drawSaveIcon(textX, ty + (statusH - 14) / 2, DSN_BLACK);
         drawTextClamped(textX + 20, ty, textW - 20, statusH, "In progress",
                         DSN_FONT_SMALL, DSN_ALIGN_LEFT, 0);
@@ -444,6 +453,87 @@ void StoryLibrary::draw(const dsn_device_info& dev, int selected, int pageOffset
   dsn_button_hints(kHints, static_cast<int>(sizeof(kHints) - 1));
   dsn_refresh();
 }
+
+namespace {
+
+void runLibraryMenu(const dsn_device_info& dev, AppSettings& settings) {
+  static const char* const kItems[] = {"Settings", "About & Help"};
+  constexpr int kCount = 2;
+
+  const int bodyH = dsn_line_height(DSN_FONT_BODY);
+  const int barH = bodyH + 16;
+  const int rowH = std::max(54, bodyH + 22);
+  const int baseW = std::min(static_cast<int>(dev.width) - neu::kGutter * 2 - neu::kModalShadow, 400);
+  const int contentH = kCount * rowH;
+
+  // Solid black menu top bar hides the inactive Library back arrow and shows
+  // the battery widget while the modal is open, matching Story Menu.
+  neu::ModalBounds bounds{};
+  bounds.topBarH = 8 + barH + 1;
+  bounds.topBarTitle = "eenk";
+  neu::ModalRect modal{};
+  int sel = 0;
+
+  auto drawMenu = [&]() {
+    modal = neu::drawCenteredModalFrame(dev, baseW, contentH, bounds, "Menu");
+    for (int i = 0; i < kCount; ++i) {
+      const int y = modal.innerY + i * rowH;
+      const bool isSel = (i == sel);
+      if (isSel) {
+        dsn_fill(modal.innerX, y, modal.innerW, rowH, DSN_BLACK);
+        neu::drawRightTriangle(modal.innerX + 12, y + rowH / 2, DSN_WHITE);
+      }
+      const char* s = kItems[i];
+      dsn_text_box(modal.innerX + 32, y, modal.innerW - 44, rowH,
+                   s, static_cast<int>(std::strlen(s)),
+                   DSN_FONT_BODY, DSN_ALIGN_LEFT, 1,
+                   isSel ? (DSN_TEXT_BOLD | DSN_TEXT_INVERTED) : 0);
+    }
+    static const char kHints[] = "Back\nSelect\nUp\nDown";
+    dsn_button_hints(kHints, static_cast<int>(sizeof(kHints) - 1));
+    dsn_refresh();
+  };
+
+  drawMenu();
+  for (;;) {
+    const unsigned ev = dsn_wait_event();
+    const unsigned type = DSN_EV_TYPE(ev);
+    if (type == DSN_EV_BACK) return;
+    if (type == DSN_EV_PREV && sel > 0) {
+      --sel;
+      drawMenu();
+    } else if (type == DSN_EV_NEXT && sel + 1 < kCount) {
+      ++sel;
+      drawMenu();
+    } else if (type == DSN_EV_CONFIRM || type == DSN_EV_TAP) {
+      int pick = sel;
+      if (type == DSN_EV_TAP) {
+        const int tx = static_cast<int>(DSN_EV_X(ev));
+        const int ty = static_cast<int>(DSN_EV_Y(ev));
+        if (!modal.contains(tx, ty)) return;
+        pick = -1;
+        for (int i = 0; i < kCount; ++i) {
+          const int y = modal.innerY + i * rowH;
+          if (ty >= y && ty < y + rowH) {
+            pick = i;
+            break;
+          }
+        }
+        if (pick < 0) continue;
+        sel = pick;
+      }
+
+      if (pick == 0) {
+        runSettingsModal(dev, settings, bounds);
+      } else if (pick == 1) {
+        runHelpModal(dev, bounds);
+      }
+      drawMenu();
+    }
+  }
+}
+
+}  // namespace
 
 int StoryLibrary::run(const dsn_device_info& dev, AppSettings& settings, int initialSelection) {
   scan();
@@ -469,12 +559,9 @@ int StoryLibrary::run(const dsn_device_info& dev, AppSettings& settings, int ini
       return -1;
     }
 
-    // Long-press Confirm or tapping top-right ≡ opens the centered halftoned Settings modal.
+    // Long-press Confirm or tapping top-right ≡ opens the centered halftoned Library Menu.
     if (type == DSN_EV_CONFIRM && held) {
-      const int barH = dsn_line_height(DSN_FONT_BODY) + 16;
-      neu::ModalBounds bounds{};
-      bounds.topBarH = 8 + barH + 1;  // Keep Library top bar + battery crisp above halftone
-      runSettingsModal(dev, settings, bounds);
+      runLibraryMenu(dev, settings);
       draw(dev, selected, pageOffset);
       continue;
     }
@@ -485,9 +572,7 @@ int StoryLibrary::run(const dsn_device_info& dev, AppSettings& settings, int ini
       const int bodyH = dsn_line_height(DSN_FONT_BODY);
       const int barH = bodyH + 16;
       if (ty < 8 + barH + 8 && tx >= static_cast<int>(dev.width) - neu::kGutter - 52) {
-        neu::ModalBounds bounds{};
-        bounds.topBarH = 8 + barH + 1;
-        runSettingsModal(dev, settings, bounds);
+        runLibraryMenu(dev, settings);
         draw(dev, selected, pageOffset);
         continue;
       }

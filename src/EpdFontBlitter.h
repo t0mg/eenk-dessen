@@ -16,14 +16,18 @@ namespace eenk_dsn {
 // at load time into row-aligned 1-bit MSB-first bitmaps for fast blitting.
 class EpdFontFace {
  public:
+  static constexpr uint32_t kNotUnpacked = 0xFFFFFFFFu;
+
   struct Glyph {
     uint8_t width = 0;
     uint8_t height = 0;
     uint8_t advanceX = 0;
-    uint8_t stride = 0;    // bytes per unpacked 1-bit row: (width + 7) / 8
+    uint8_t stride = 0;         // bytes per unpacked 1-bit row: (width + 7) / 8
     int16_t left = 0;
     int16_t top = 0;
-    uint32_t offset = 0;   // byte offset into _bitmap1b
+    uint16_t srcLength = 0;     // byte length in _rawBitmap
+    uint32_t srcOffset = 0;     // byte offset into _rawBitmap
+    mutable uint32_t offset = kNotUnpacked;  // byte offset into _bitmap1b once unpacked
   };
 
   struct Interval {
@@ -33,8 +37,9 @@ class EpdFontFace {
   };
 
   // Load an .epdfont file from SD via dsn_fs_read_at().
+  // Glyphs are unpacked lazily into 1-bit row-aligned bitmaps on first draw so
+  // multi-face Unicode fonts (e.g. Literata, 897 glyphs/face) load in ~0.2s.
   // `twoBitThreshold`: minimum raw 2-bit ink level (1..3) treated as black.
-  //   1 matches GfxRenderer::BW (fuller strokes); 2 gives crisper 1-bit stems.
   bool load(const char* path, uint8_t twoBitThreshold = 2);
   void unload();
 
@@ -48,9 +53,10 @@ class EpdFontFace {
   int allMinBot() const { return _allMinBot; }
 
   const Glyph* findGlyph(uint32_t cp) const;
-  const uint8_t* bitmapData() const { return _bitmap1b.data(); }
+  const uint8_t* glyphBitmap(const Glyph& g) const;
   size_t memoryBytes() const {
-    return _intervals.size() * sizeof(Interval) + _glyphs.size() * sizeof(Glyph) + _bitmap1b.size();
+    return _intervals.size() * sizeof(Interval) + _glyphs.size() * sizeof(Glyph) +
+           _rawBitmap.size() + _bitmap1b.size();
   }
 
  private:
@@ -60,7 +66,10 @@ class EpdFontFace {
 
   std::vector<Interval> _intervals;
   std::vector<Glyph> _glyphs;
-  std::vector<uint8_t> _bitmap1b;
+  std::vector<uint8_t> _rawBitmap;
+  mutable std::vector<uint8_t> _bitmap1b;
+  bool _is2Bit = false;
+  uint8_t _threshold = 2;
   int32_t _asciiLut[kAsciiCount] = {};  // glyph index or -1
   int _advanceY = 24;
   int _ascender = 18;
