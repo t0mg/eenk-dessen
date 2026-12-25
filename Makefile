@@ -164,8 +164,9 @@ device: $(OUT)/eenk-device.elf
 	@mkdir -p $(OUT)/sd/plugins/eenk/fonts
 	$(OBJCOPY) -O binary $(OUT)/eenk-device.elf $(OUT)/sd/plugins/eenk/app.bin
 	cp manifest.json $(OUT)/sd/plugins/eenk/manifest.json
+	cp plugin.js $(OUT)/sd/plugins/eenk/plugin.js
 	@if [ -d assets/fonts ]; then cp assets/fonts/*.epdfont $(OUT)/sd/plugins/eenk/fonts/; fi
-	@ls -lh $(OUT)/sd/plugins/eenk/app.bin $(OUT)/sd/plugins/eenk/fonts/
+	@ls -lh $(OUT)/sd/plugins/eenk/app.bin $(OUT)/sd/plugins/eenk/plugin.js $(OUT)/sd/plugins/eenk/manifest.json $(OUT)/sd/plugins/eenk/fonts/
 	@echo "Staged 4 MiB PSRAM plugin at $(OUT)/sd/plugins/eenk/"
 
 test: $(OUT)/eenk.bin verify-isa runner

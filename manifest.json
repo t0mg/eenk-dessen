@@ -1,5 +1,19 @@
 {
   "title": "eenk",
+  "version": "0.1.0",
   "description": "Play Ink interactive fiction stories with custom fonts and illustrations",
-  "requires": ["psram"]
+  "author": "t0mg",
+  "mount": "files",
+  "requires": ["psram"],
+  "files": [
+    "manifest.json",
+    "app.bin",
+    "plugin.js",
+    "fonts/serif.epdfont",
+    "fonts/serif-bold.epdfont",
+    "fonts/serif-italic.epdfont",
+    "fonts/serif-small.epdfont",
+    "fonts/serif-small-bold.epdfont",
+    "fonts/serif-small-italic.epdfont"
+  ]
 }

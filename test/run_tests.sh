@@ -224,4 +224,9 @@ if [[ -f "$STAGING/stories/love/story.bin" ]]; then
   echo "  PASS"
 fi
 
+if command -v node >/dev/null 2>&1 && [[ -f "$ROOT/test/test_plugin.js" ]]; then
+  echo "[test 10] WebUI plugin.js (.eenk unpack, catalog, CrossPoint HTTP contract)..."
+  node "$ROOT/test/test_plugin.js"
+fi
+
 echo "All eenk-dessen tests passed!"
