@@ -50,9 +50,11 @@ class StoryPlayer {
                          bool isResume) const;
   bool loadStory(const std::string& storyBinPath);
   void startFresh();
-  void applyTurn(bool markPreviousOld);
+  size_t applyTurn(bool markPreviousOld, const std::string* skipCheckpointTitle = nullptr);
   void saveProgress();
-  void recordCheckpoint(const std::string& title);
+  bool recordCheckpoint(const std::string& title,
+                        const std::deque<eenk::Paragraph>* historyOverride = nullptr);
+  bool restoreCheckpointByIndex(const dsn_device_info& dev, size_t cpIdx);
 
   void rebuildLayout(const dsn_device_info& dev);
   void invalidateWrapCache();
@@ -67,7 +69,9 @@ class StoryPlayer {
                       std::vector<std::vector<eenk::StyledRun>>& outLines) const;
 
   bool runStoryMenu(const dsn_device_info& dev);
-  bool runCheckpointPicker(const dsn_device_info& dev);
+  bool runChapterPicker(const dsn_device_info& dev);
+  bool runConfirmDialog(const dsn_device_info& dev, const char* title,
+                        const std::string& message, const char* confirmLabel) const;
 
   void pageForward(const dsn_device_info& dev);
   void pageBackward(const dsn_device_info& dev);
@@ -78,7 +82,10 @@ class StoryPlayer {
   int viewportTop() const;
   int viewportBottom(const dsn_device_info& dev) const;
 
-  static constexpr size_t kMaxHistoryParagraphs = 60;
+  // Bound old scrollback by wrapped visual lines (~6-7 screens on X4 Pro)
+  // while never evicting current-turn lines.
+  static constexpr size_t kHistoryTargetLines = 140;
+  static constexpr size_t kHistoryAbsoluteMaxParagraphs = 120;
   static constexpr int kMarginX = 24;
   static constexpr int kChoicePadY = 10;
   static constexpr int kChoicePadX = 14;
@@ -88,6 +95,7 @@ class StoryPlayer {
   std::string _storyDir;
   std::vector<uint8_t> _storyBytes;
   eenk::StoryMetadata _meta{};
+  bool _autoCheckpoint = false;
   eenk::StoryRunner _runner;
   eenk::SaveStore _saveStore;
   eenk::FileSystemOps _fsOps;
@@ -130,6 +138,7 @@ class StoryPlayer {
   std::vector<RectHit> _choiceHitRects;
   std::vector<int> _choiceDrawY;
   RectHit _menuBtnRect{0, 0, 0, 0};
+  RectHit _endMenuBtnRect{0, 0, 0, 0};
 };
 
 }  // namespace eenk_dsn

@@ -3,6 +3,7 @@ build/
 *.d
 *.elf
 *.bin
+!test/fixtures/**/*.bin
 *.map
 *.png
 test/staging/

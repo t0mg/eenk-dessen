@@ -95,4 +95,46 @@ if [[ -f "$STAGING/stories/the_intercept/story.bin" ]]; then
   echo "  PASS"
 fi
 
+if [[ -f "$ROOT/test/fixtures/checkpoints_demo/story.bin" ]]; then
+  # 7. Verify @autocheckpoint (FLAG_AUTO_CHECKPOINT), named # CHAPTER rewind, and pruning
+  echo "[test 7] Checkpoints & chapters (@autocheckpoint + # CHAPTER rewind + pruning)..."
+  CP_STG="$STAGING/cp_test"
+  rm -rf "$CP_STG" && mkdir -p "$CP_STG/stories/checkpoints_demo"
+  cp "$ROOT/test/fixtures/checkpoints_demo/story.bin" "$CP_STG/stories/checkpoints_demo/"
+
+  # Enter story -> Enter Act II -> Take deadly trap -> Story Ended
+  out="$(printf "ccc" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=466x788 \
+    DESSEN_FS_ROOT="$CP_STG" "$RUNNER" "$APP")"
+  echo "$out" | grep -q -- "-- The End --" || { echo "FAIL: expected story ending"; exit 1; }
+  echo "$out" | grep -q "Story Menu" || { echo "FAIL: expected Story Menu pill at story end"; exit 1; }
+
+  # Relaunch (auto-resume death screen) -> Confirm (Story Menu) -> Rewind to last checkpoint (@autocheckpoint)
+  out="$(printf "cncnc" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=466x788 \
+    DESSEN_FS_ROOT="$CP_STG" "$RUNNER" "$APP")"
+  echo "$out" | grep -q "Rewind to last checkpoint" || { echo "FAIL: missing @autocheckpoint menu option"; exit 1; }
+  echo "$out" | grep -q "Take the safe exit" || { echo "FAIL: @autocheckpoint did not restore Act II choices"; exit 1; }
+
+  # Open Story Menu (C) -> Rewind to... (nn c) -> Act II (preselected, c Confirm, n c Rewind) -> replays Act II from line 1
+  out="$(printf "Cnnccnc" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=466x788 \
+    DESSEN_FS_ROOT="$CP_STG" "$RUNNER" "$APP")"
+  echo "$out" | grep -q "Act II - The Vault" || { echo "FAIL: Act II missing from chapter picker"; exit 1; }
+  echo "$out" | grep -q "Inside the silent vault" || { echo "FAIL: Act II chapter rewind did not replay line 1"; exit 1; }
+
+  # Unnamed checkpoint after Act II was pruned, so Rewind to... is now menu item #1:
+  # Open Story Menu (C) -> Rewind to... (n c) -> p (Act I) -> c (Confirm) -> n c (Rewind)
+  out="$(printf "Cncpcnc" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=466x788 \
+    DESSEN_FS_ROOT="$CP_STG" "$RUNNER" "$APP")"
+  echo "$out" | grep -q "Enter Act II" || { echo "FAIL: Act I chapter rewind did not restore Act I choices"; exit 1; }
+
+  # Verify Act II was pruned from Rewind to...
+  out="$(printf "Cnc" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=466x788 \
+    DESSEN_FS_ROOT="$CP_STG" "$RUNNER" "$APP")"
+  echo "$out" | grep -q "Act I - The Gate" || { echo "FAIL: Act I missing after rewind"; exit 1; }
+  if echo "$out" | grep -q "Act II - The Vault"; then
+    echo "FAIL: Act II was not pruned after rewinding to Act I"
+    exit 1
+  fi
+  echo "  PASS"
+fi
+
 echo "All eenk-dessen tests passed!"

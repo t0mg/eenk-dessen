@@ -386,7 +386,8 @@ void EpdFontFamilyBlitter::blitGlyphToCanvas(const EpdFontFace& face, const EpdF
 }
 
 void EpdFontFamilyBlitter::drawRuns(int x, int y, int maxWidth,
-                                    const std::vector<eenk::StyledRun>& runs, int color) {
+                                    const std::vector<eenk::StyledRun>& runs,
+                                    int color, bool halftone) {
   if (!isLoaded() || runs.empty() || maxWidth <= 0) return;
 
   // Height covers ascender + descender (plus a little headroom for overhangs).
@@ -453,6 +454,16 @@ void EpdFontFamilyBlitter::drawRuns(int x, int y, int maxWidth,
       std::memmove(_lineCanvas.data() + row * blitStride,
                    _lineCanvas.data() + row * canvasStride,
                    static_cast<size_t>(blitStride));
+    }
+  }
+
+  if (halftone) {
+    for (int row = 0; row < canvasH; ++row) {
+      const uint8_t mask = (((y + row) ^ x) & 1) ? 0x55u : 0xAAu;
+      uint8_t* rowPtr = _lineCanvas.data() + row * blitStride;
+      for (int b = 0; b < blitStride; ++b) {
+        rowPtr[b] &= mask;
+      }
     }
   }
 

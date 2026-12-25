@@ -65,6 +65,38 @@ bool hitContains(int x, int y, int rx, int ry, int rw, int rh) {
   return rw > 0 && rh > 0 && x >= rx && x < rx + rw && y >= ry && y < ry + rh;
 }
 
+// 14x7 filled triangles matching eenk firmware's GfxRenderer::drawDownTriangleIcon /
+// drawUpTriangleIcon. Blitted via dsn_bitmap so desktop and CrossPoint render identically.
+static constexpr uint8_t kDownTriangle14x7[14] = {
+    0xFF, 0xFC,  // 14 px
+    0x7F, 0xF8,  // 12 px
+    0x3F, 0xF0,  // 10 px
+    0x1F, 0xE0,  //  8 px
+    0x0F, 0xC0,  //  6 px
+    0x07, 0x80,  //  4 px
+    0x03, 0x00,  //  2 px
+};
+
+static constexpr uint8_t kUpTriangle14x7[14] = {
+    0x03, 0x00,  //  2 px
+    0x07, 0x80,  //  4 px
+    0x0F, 0xC0,  //  6 px
+    0x1F, 0xE0,  //  8 px
+    0x3F, 0xF0,  // 10 px
+    0x7F, 0xF8,  // 12 px
+    0xFF, 0xFC,  // 14 px
+};
+
+void drawDownTriangle(int centerX, int y) {
+  dsn_bitmap(centerX - 7, y, 14, 7, kDownTriangle14x7, sizeof(kDownTriangle14x7),
+             14, 7, DSN_BITMAP_BW, DSN_BITMAP_CENTER, DSN_BLACK, 0);
+}
+
+void drawUpTriangle(int centerX, int y) {
+  dsn_bitmap(centerX - 7, y, 14, 7, kUpTriangle14x7, sizeof(kUpTriangle14x7),
+             14, 7, DSN_BITMAP_BW, DSN_BITMAP_CENTER, DSN_BLACK, 0);
+}
+
 }  // namespace
 
 int StoryPlayer::narrativeLineHeight() const {
@@ -80,8 +112,8 @@ int StoryPlayer::viewportTop() const {
 }
 
 int StoryPlayer::viewportBottom(const dsn_device_info& dev) const {
-  const int smallH = dsn_line_height(DSN_FONT_SMALL);
-  return static_cast<int>(dev.height) - static_cast<int>(dev.hint_height) - smallH - 18;
+  // Compact 24px bottom strip for the centered down-chevron when more text is below.
+  return static_cast<int>(dev.height) - static_cast<int>(dev.hint_height) - 24;
 }
 
 void StoryPlayer::showLoadingScreen(const dsn_device_info& dev, const std::string& storyBinPath,
@@ -137,6 +169,7 @@ bool StoryPlayer::loadStory(const std::string& storyBinPath) {
     return false;
   }
   const uint32_t dtInk = PerfLog::nowSec() - tInk0;
+  _autoCheckpoint = _meta.hasAutoCheckpoint();
 
   // Load custom .epdfont family (story folder -> /fonts/ -> <appDir>/default.epdfont).
   const uint32_t tFont0 = PerfLog::nowSec();
@@ -160,26 +193,48 @@ bool StoryPlayer::loadStory(const std::string& storyBinPath) {
   const uint32_t tSave0 = PerfLog::nowSec();
   const PerfCounters cSave0 = PerfLog::snapshot();
   bool restored = false;
-  if (_saveStore.load(_fsOps) && _saveStore.hasMainProgress()) {
-    std::vector<uint8_t> snap;
-    std::vector<eenk::Paragraph> savedHistory;
-    if (_saveStore.takeMainProgress(snap, savedHistory) &&
-        _runner.loadSnapshot(snap.data(), snap.size())) {
-      _history.clear();
-      invalidateWrapCache();
-      for (auto& p : savedHistory) {
-        _history.push_back(std::move(p));
-        _wrappedHistory.emplace_back();
+  if (_saveStore.load(_fsOps)) {
+    if (_saveStore.hasMainProgress()) {
+      std::vector<uint8_t> snap;
+      std::vector<eenk::Paragraph> savedHistory;
+      if (_saveStore.takeMainProgress(snap, savedHistory) &&
+          _runner.loadSnapshot(snap.data(), snap.size())) {
+        _history.clear();
+        invalidateWrapCache();
+        for (auto& p : savedHistory) {
+          _history.push_back(std::move(p));
+          _wrappedHistory.emplace_back();
+        }
+        _runner.collectChoices(_choices);
+        _storyEnded = _choices.empty();
+        restored = true;
       }
-      _runner.collectChoices(_choices);
-      _storyEnded = _choices.empty();
-      restored = true;
+    } else if (!_saveStore.checkpoints().empty()) {
+      // Fallback: if main progress is absent (e.g. legacy checkpoint-only save),
+      // restore the latest checkpoint just like native eenk.
+      int cpIdx = _saveStore.unnamedCheckpointIndex();
+      if (cpIdx < 0) cpIdx = static_cast<int>(_saveStore.checkpoints().size()) - 1;
+      const std::string cpTitle = _saveStore.checkpoints()[static_cast<size_t>(cpIdx)].title;
+      std::vector<uint8_t> snap;
+      std::vector<eenk::Paragraph> savedHistory;
+      if (_saveStore.loadCheckpointAndPrune(static_cast<size_t>(cpIdx), _fsOps, snap, savedHistory) &&
+          _runner.loadSnapshot(snap.data(), snap.size())) {
+        _history.clear();
+        invalidateWrapCache();
+        for (auto& p : savedHistory) {
+          _history.push_back(std::move(p));
+          _wrappedHistory.emplace_back();
+        }
+        applyTurn(/*markPreviousOld=*/false, cpTitle.empty() ? nullptr : &cpTitle);
+        _needsSave = true;
+        restored = true;
+      }
     }
   }
   const uint32_t dtSaveLoad = PerfLog::nowSec() - tSave0;
   const PerfCounters dcSaveLoad = PerfLog::snapshot() - cSave0;
 
-  PerfLog::logf("LOAD_DONE bytes=%u read=%us(rd=%u) ink=%us font=%us(%s,%uKB) media=%us(%d) hash=%us save_load=%us(restored=%d,rd=%u,hist=%u) heap=%u/%uKB",
+  PerfLog::logf("LOAD_DONE bytes=%u read=%us(rd=%u) ink=%us font=%us(%s,%uKB) media=%us(%d) hash=%us autocp=%d cps=%u save_load=%us(restored=%d,rd=%u,hist=%u) heap=%u/%uKB",
                 static_cast<unsigned>(_storyBytes.size()),
                 static_cast<unsigned>(dtRead), static_cast<unsigned>(dcRead.fsReadCalls),
                 static_cast<unsigned>(dtInk),
@@ -188,6 +243,8 @@ bool StoryPlayer::loadStory(const std::string& storyBinPath) {
                 static_cast<unsigned>(_font.totalMemoryBytes() / 1024),
                 static_cast<unsigned>(dtMedia), _media.isLoaded() ? 1 : 0,
                 static_cast<unsigned>(dtHash),
+                _autoCheckpoint ? 1 : 0,
+                static_cast<unsigned>(_saveStore.checkpoints().size()),
                 static_cast<unsigned>(dtSaveLoad), restored ? 1 : 0,
                 static_cast<unsigned>(dcSaveLoad.fsReadCalls),
                 static_cast<unsigned>(_history.size()),
@@ -219,24 +276,78 @@ void StoryPlayer::startFresh() {
   _needsSave = true;
 }
 
-void StoryPlayer::recordCheckpoint(const std::string& title) {
-  const size_t snapLen = _runner.computeSnapshotSize();
-  if (snapLen == 0) return;
-  PerfLog::logf("CHECKPOINT title='%s' snap=%uB", title.c_str(), static_cast<unsigned>(snapLen));
-  _saveStore.setCheckpointBorrowed(
-      title, snapLen, _history,
-      [this](eenk::IWriter& w) -> size_t { return _runner.streamSnapshotTo(w); });
+bool StoryPlayer::recordCheckpoint(const std::string& title,
+                                   const std::deque<eenk::Paragraph>* historyOverride) {
+  std::vector<uint8_t> snap;
+  if (!_runner.createSnapshotBytes(snap) || snap.empty()) {
+    PerfLog::logf("CHECKPOINT_FAIL title='%s'",
+                  title.empty() ? "(unnamed)" : title.c_str());
+    return false;
+  }
+
+  std::vector<eenk::Paragraph> histCopy;
+  if (title.empty()) {
+    const auto& src = historyOverride ? *historyOverride : _history;
+    histCopy.assign(src.begin(), src.end());
+  }
+
+  _saveStore.setCheckpoint(title, snap.data(), snap.size(), histCopy, /*borrowSnapshot=*/false);
+  PerfLog::logf("CHECKPOINT title='%s' snap=%uB hist=%u",
+                title.empty() ? "(unnamed)" : title.c_str(),
+                static_cast<unsigned>(snap.size()),
+                static_cast<unsigned>(histCopy.size()));
+  return true;
 }
 
-void StoryPlayer::applyTurn(bool markPreviousOld) {
+size_t StoryPlayer::applyTurn(bool markPreviousOld, const std::string* skipCheckpointTitle) {
   if (markPreviousOld) {
     for (auto& p : _history) p.isOld = true;
   }
 
+  // Capture the pre-turn runner state (when _turnCount > 0, so ip offset > 0:
+  // inkcpp treats ip offset 0 as nullptr/ended on reload) so a # CHAPTER: <Title>
+  // knot tag firing on line 1 records the exact start of the chapter before line 1
+  // is consumed, allowing full replay from the opening sentence on rewind.
+  std::vector<uint8_t> preTurnSnap;
+  if (_turnCount > 0) {
+    _runner.createSnapshotBytes(preTurnSnap);
+  }
+  std::vector<std::string> seenNamedInTurn;
+
   const uint32_t t0 = PerfLog::nowSec();
   eenk::TurnResult turn;
-  _runner.stepTurn(turn, [this](const std::string& cpTitle) {
-    recordCheckpoint(cpTitle);
+  _runner.stepTurn(turn, [this, &turn, &preTurnSnap, &seenNamedInTurn,
+                          skipCheckpointTitle](const std::string& cpTitle) {
+    if (cpTitle.empty()) {
+      // Mid-turn unnamed # CHECKPOINT: include lines already emitted up to this tag.
+      std::deque<eenk::Paragraph> combined(_history.begin(), _history.end());
+      for (const auto& p : turn.paragraphs) {
+        eenk::Paragraph copy = p;
+        copy.isOld = false;
+        combined.push_back(std::move(copy));
+      }
+      recordCheckpoint(cpTitle, &combined);
+      return;
+    }
+
+    // Preserve the exact pre-turn checkpoint when replaying the chapter we just rewound to.
+    if (skipCheckpointTitle && *skipCheckpointTitle == cpTitle) {
+      return;
+    }
+    // inkcpp keeps knot tags active on every line of a knot; record each named
+    // chapter only once per turn so subsequent lines don't overwrite the start.
+    for (const auto& seen : seenNamedInTurn) {
+      if (seen == cpTitle) return;
+    }
+    seenNamedInTurn.push_back(cpTitle);
+
+    if (turn.paragraphs.size() <= 1 && !preTurnSnap.empty()) {
+      _saveStore.setCheckpoint(cpTitle, preTurnSnap.data(), preTurnSnap.size(), {}, false);
+      PerfLog::logf("CHECKPOINT title='%s' snap=%uB hist=0 (pre-turn)",
+                    cpTitle.c_str(), static_cast<unsigned>(preTurnSnap.size()));
+    } else {
+      recordCheckpoint(cpTitle);
+    }
   });
   const uint32_t dt = PerfLog::nowSec() - t0;
 
@@ -244,6 +355,7 @@ void StoryPlayer::applyTurn(bool markPreviousOld) {
     _errorMsg = turn.errorMessage.empty() ? "Story runtime error" : turn.errorMessage;
   }
 
+  const size_t newParas = turn.paragraphs.size();
   size_t newChars = 0;
   size_t newImgs = 0;
   for (auto& p : turn.paragraphs) {
@@ -253,7 +365,8 @@ void StoryPlayer::applyTurn(bool markPreviousOld) {
     _history.push_back(std::move(p));
     _wrappedHistory.emplace_back();
   }
-  while (_history.size() > kMaxHistoryParagraphs) {
+  // Failsafe bound only; normal old-history trimming runs by wrapped line count in rebuildLayout().
+  while (_history.size() > kHistoryAbsoluteMaxParagraphs) {
     _history.pop_front();
     if (!_wrappedHistory.empty()) _wrappedHistory.pop_front();
   }
@@ -265,10 +378,11 @@ void StoryPlayer::applyTurn(bool markPreviousOld) {
 
   PerfLog::logf("STEP turn=%u dt=%us new_paras=%u new_chars=%u new_imgs=%u choices=%u hist_paras=%u hist_chars=%u",
                 static_cast<unsigned>(_turnCount), static_cast<unsigned>(dt),
-                static_cast<unsigned>(turn.paragraphs.size()), static_cast<unsigned>(newChars),
+                static_cast<unsigned>(newParas), static_cast<unsigned>(newChars),
                 static_cast<unsigned>(newImgs), static_cast<unsigned>(_choices.size()),
                 static_cast<unsigned>(_history.size()),
                 static_cast<unsigned>(countHistoryChars(_history)));
+  return newParas;
 }
 
 void StoryPlayer::saveProgress() {
@@ -434,9 +548,42 @@ void StoryPlayer::rebuildLayout(const dsn_device_info& dev) {
     _wrapCacheWidth = contentW;
   }
 
+  // Pass 1: wrap any newly added paragraphs into `_wrappedHistory`.
+  size_t newlyWrapped = 0;
+  size_t totalWrappedLines = 0;
+  for (size_t pi = 0; pi < _history.size(); ++pi) {
+    const auto& para = _history[pi];
+    if (para.isImage) {
+      totalWrappedLines += 4;
+      continue;
+    }
+    auto& cachedLines = _wrappedHistory[pi];
+    if (cachedLines.empty() && !para.runs.empty()) {
+      if (_font.isLoaded()) {
+        _font.wrapRuns(para.runs, contentW, cachedLines);
+      } else {
+        wrapNativeText(para.plainText(), contentW, cachedLines);
+      }
+      ++newlyWrapped;
+    }
+    totalWrappedLines += std::max<size_t>(1, cachedLines.size());
+  }
+
+  // Pass 2: trim oldest previous-turn paragraphs (`isOld == true`) down to
+  // `kHistoryTargetLines` visual lines. Never evict current-turn paragraphs so
+  // even very long turns always open cleanly at their first line.
+  while (totalWrappedLines > kHistoryTargetLines && _history.size() > 1 && _history.front().isOld) {
+    const size_t cost = _history.front().isImage
+                            ? 4u
+                            : std::max<size_t>(1, _wrappedHistory.front().size());
+    totalWrappedLines = (totalWrappedLines > cost) ? (totalWrappedLines - cost) : 0;
+    _history.pop_front();
+    _wrappedHistory.pop_front();
+  }
+
+  // Pass 3: build flat visual line list using non-owning pointers into `_wrappedHistory`.
   bool sawOld = false;
   bool insertedSep = false;
-  size_t newlyWrapped = 0;
 
   for (size_t pi = 0; pi < _history.size(); ++pi) {
     const auto& para = _history[pi];
@@ -466,15 +613,6 @@ void StoryPlayer::rebuildLayout(const dsn_device_info& dev) {
     }
 
     auto& cachedLines = _wrappedHistory[pi];
-    if (cachedLines.empty() && !para.runs.empty()) {
-      if (_font.isLoaded()) {
-        _font.wrapRuns(para.runs, contentW, cachedLines);
-      } else {
-        wrapNativeText(para.plainText(), contentW, cachedLines);
-      }
-      ++newlyWrapped;
-    }
-
     for (size_t li = 0; li < cachedLines.size(); ++li) {
       VisualLine vl;
       vl.runs = &cachedLines[li];
@@ -492,7 +630,7 @@ void StoryPlayer::rebuildLayout(const dsn_device_info& dev) {
   _lineOffsets = eenk::buildLineStartOffsets(_lineMetrics);
   _totalNarrativeH = _lineOffsets.empty() ? 0 : _lineOffsets.back();
 
-  // Lay out choices below narrative
+  // Lay out choices (or story-ended menu button) below narrative
   _choiceMetrics.marginY = 12;
   _choiceMetrics.choicePadding = kChoiceGap;
   const int choiceTextW = contentW - kChoicePadX * 2;
@@ -519,8 +657,14 @@ void StoryPlayer::rebuildLayout(const dsn_device_info& dev) {
     // choice doesn't report a phantom scroll offset.
     if (choicesSum >= kChoiceGap) choicesSum -= kChoiceGap;
     _choiceMetrics.totalHeight = _choiceMetrics.marginY + choicesSum;
+    _totalContentH = _totalNarrativeH + _choiceMetrics.totalHeight;
+  } else if (_storyEnded) {
+    const int bodyH = dsn_line_height(DSN_FONT_BODY);
+    const int endBtnH = std::max(48, bodyH + 22);
+    _totalContentH = _totalNarrativeH + 16 + bodyH + 16 + endBtnH + 12;
+  } else {
+    _totalContentH = _totalNarrativeH;
   }
-  _totalContentH = _totalNarrativeH + _choiceMetrics.totalHeight;
 
   const uint32_t dt = PerfLog::nowSec() - t0;
   const PerfCounters dc = PerfLog::snapshot() - c0;
@@ -564,8 +708,8 @@ void StoryPlayer::drawTopBar(const dsn_device_info& dev, int barH) const {
     dsn_line(menuX + 12, ly, menuX + 32, ly, 2, DSN_BLACK);
   }
 
-  // Hairline rule under bar
-  dsn_line(kMarginX, barY + barH, w - kMarginX, barY + barH, 1, DSN_LIGHT_GRAY);
+  // Solid 1px black rule under bar (avoids odd-row disappearance of 1px light gray).
+  dsn_line(kMarginX, barY + barH, w - kMarginX, barY + barH, 1, DSN_BLACK);
 }
 
 void StoryPlayer::drawChoicePill(const dsn_device_info& dev, size_t idx, int cy,
@@ -641,8 +785,6 @@ void StoryPlayer::updateChoiceHighlight(const dsn_device_info& dev, int oldIdx, 
   const int vpBot = viewportBottom(dev);
   const int vpH = std::max(1, vpBot - vpTop);
   const int w = dev.width;
-  const int smallH = dsn_line_height(DSN_FONT_SMALL);
-  const int contentW = w - kMarginX * 2;
 
   dsn_set_clip(0, vpTop, w, vpH);
   if (oldIdx >= 0 && static_cast<size_t>(oldIdx) < _choiceDrawY.size() &&
@@ -656,14 +798,6 @@ void StoryPlayer::updateChoiceHighlight(const dsn_device_info& dev, int oldIdx, 
                    true, false);
   }
   dsn_set_clip(0, 0, -1, -1);
-
-  // Update footer counter in place as well.
-  const int footerY = static_cast<int>(dev.height) - static_cast<int>(dev.hint_height) - smallH - 8;
-  dsn_fill(kMarginX, footerY, contentW, smallH, DSN_WHITE);
-  char foot[64];
-  std::snprintf(foot, sizeof(foot), "Choice %d / %u", newIdx + 1,
-                static_cast<unsigned>(_choices.size()));
-  drawTextClamped(kMarginX, footerY, contentW, smallH, foot, DSN_FONT_SMALL, DSN_ALIGN_CENTER, 0);
   dsn_refresh();
 }
 
@@ -672,9 +806,7 @@ void StoryPlayer::draw(const dsn_device_info& dev) {
   const PerfCounters c0 = PerfLog::snapshot();
 
   const int w = dev.width;
-  const int h = dev.height;
   const int bodyH = dsn_line_height(DSN_FONT_BODY);
-  const int smallH = dsn_line_height(DSN_FONT_SMALL);
   const int barH = bodyH + 16;
   const int vpTop = viewportTop();
   const int vpBot = viewportBottom(dev);
@@ -686,6 +818,7 @@ void StoryPlayer::draw(const dsn_device_info& dev) {
   _scrollY = std::max(0, std::min(_scrollY, maxScroll));
 
   _menuBtnRect = {w - kMarginX - 52, 0, 52 + kMarginX, 8 + barH};
+  _endMenuBtnRect = {0, 0, 0, 0};
   _choiceHitRects.assign(_choiceLayouts.size(), {0, 0, 0, 0});
   _choiceDrawY.assign(_choiceLayouts.size(), 0);
 
@@ -707,13 +840,14 @@ void StoryPlayer::draw(const dsn_device_info& dev) {
     } else if (vl.isSeparator) {
       if (lineY >= vpTop && lineY + vl.drawHeight <= vpBot) {
         const int sy = lineY + vl.drawHeight / 2;
-        dsn_line(kMarginX + 40, sy, w - kMarginX - 40, sy, 1, DSN_LIGHT_GRAY);
+        const int sepW = std::max(60, contentW - 120);
+        dsn_fill(kMarginX + (contentW - sepW) / 2, sy, sepW, 2, DSN_DARK_GRAY);
       }
     } else {
       // Never slice text lines horizontally across viewport edges.
       if (lineY < vpTop || lineY + vl.drawHeight > vpBot || !vl.runs) continue;
       if (_font.isLoaded()) {
-        _font.drawRuns(kMarginX, lineY, contentW, *vl.runs, DSN_BLACK);
+        _font.drawRuns(kMarginX, lineY, contentW, *vl.runs, DSN_BLACK, /*halftone=*/vl.isOld);
       } else {
         std::string plain;
         for (const auto& r : *vl.runs) plain += r.text;
@@ -747,30 +881,33 @@ void StoryPlayer::draw(const dsn_device_info& dev) {
       drawTextClamped(kMarginX, endY, contentW, bodyH, "-- The End --",
                       DSN_FONT_BODY, DSN_ALIGN_CENTER, DSN_TEXT_BOLD);
     }
+    const int endBtnH = std::max(48, bodyH + 22);
+    const int btnY = endY + bodyH + 16;
+    if (btnY + endBtnH > vpTop && btnY < vpBot) {
+      dsn_fill_round(kMarginX, btnY, contentW, endBtnH, DSN_BLACK, 8, DSN_CORNERS_ALL);
+      drawTextClamped(kMarginX + kChoicePadX, btnY, contentW - kChoicePadX * 2, endBtnH,
+                      "Story Menu", DSN_FONT_BODY, DSN_ALIGN_CENTER, DSN_TEXT_INVERTED);
+      const int hitTop = std::max(vpTop, btnY);
+      const int hitBot = std::min(vpBot, btnY + endBtnH);
+      if (hitBot > hitTop) {
+        _endMenuBtnRect = {kMarginX, hitTop, contentW, hitBot - hitTop};
+      }
+    }
   }
 
-  // Lift clip and draw footer line + button hints
+  // Lift clip and draw centered downward chevron when more content is below
+  // (matches native eenk firmware's bottom down-triangle indicator).
   dsn_set_clip(0, 0, -1, -1);
-  const int footerY = h - static_cast<int>(dev.hint_height) - smallH - 8;
-  char foot[96];
-  const int curPage = (maxScroll == 0) ? 1 : ((_scrollY + vpH - 1) / vpH + 1);
-  const int totPages = (maxScroll == 0) ? 1 : ((_totalContentH + vpH - 1) / vpH);
   if (_scrollY < maxScroll) {
-    std::snprintf(foot, sizeof(foot), "Page %d / %d - More below", curPage, totPages);
-  } else if (!_choices.empty()) {
-    std::snprintf(foot, sizeof(foot), "Choice %d / %u", _selectedChoice + 1,
-                  static_cast<unsigned>(_choices.size()));
-  } else {
-    std::snprintf(foot, sizeof(foot), "Story ended - Press Confirm for menu");
-  }
-  drawTextClamped(kMarginX, footerY, contentW, smallH, foot, DSN_FONT_SMALL, DSN_ALIGN_CENTER, 0);
-
-  if (_scrollY < maxScroll) {
+    drawDownTriangle(w / 2, vpBot + 9);
     static const char kHintsMore[] = "Back\nNext Pg\nPrev\nNext";
     dsn_button_hints(kHintsMore, static_cast<int>(sizeof(kHintsMore) - 1));
-  } else {
+  } else if (!_choices.empty()) {
     static const char kHintsChoose[] = "Back\nSelect\nPrev\nNext";
     dsn_button_hints(kHintsChoose, static_cast<int>(sizeof(kHintsChoose) - 1));
+  } else {
+    static const char kHintsEnd[] = "Back\nMenu\nPrev\nNext";
+    dsn_button_hints(kHintsEnd, static_cast<int>(sizeof(kHintsEnd) - 1));
   }
 
   const uint32_t dtPreRefresh = PerfLog::nowSec() - t0;
@@ -847,40 +984,218 @@ void StoryPlayer::selectChoice(const dsn_device_info& dev, size_t idx) {
   // 1. Immediate visual acknowledgment before stepping Ink / laying out.
   flashChoiceActivation(dev, idx);
 
+  // 2. Auto-checkpoint (opt-in via @autocheckpoint / FLAG_AUTO_CHECKPOINT):
+  //    snapshot BEFORE marking history old and BEFORE runner.choose() so
+  //    rewinding returns to this exact decision screen with choices visible.
+  if (_autoCheckpoint) {
+    recordCheckpoint("");
+  }
+
   eenk::ChooseResult res = _runner.choose(idx);
   if (!res.ok) return;
+
+  bool markOldInStep = true;
   if (res.hasCheckpointTag) {
+    for (auto& p : _history) p.isOld = true;
+    markOldInStep = false;
     recordCheckpoint(res.checkpointTitle);
   }
 
-  // 2. Advance story, incrementally lay out new paragraphs, and push frame to e-ink FIRST.
-  applyTurn(/*markPreviousOld=*/true);
+  // 3. Advance story, incrementally lay out new paragraphs, and push frame to e-ink FIRST.
+  applyTurn(/*markPreviousOld=*/markOldInStep);
   rebuildLayout(dev);
   scrollToLatestTurn(dev);
   draw(dev);
 
-  // 3. Persist ENK3 save silently after the new turn is already visible on screen.
+  // 4. Persist ENK3 save (main progress + any new checkpoints) silently after refresh.
   saveProgress();
   PerfLog::logf("CHOOSE_DONE dt=%us", static_cast<unsigned>(PerfLog::nowSec() - t0));
   PerfLog::flush();
 }
 
-bool StoryPlayer::runCheckpointPicker(const dsn_device_info& dev) {
-  std::vector<std::pair<size_t, std::string>> items;
-  if (_saveStore.hasUnnamedCheckpoint()) {
-    int idx = _saveStore.unnamedCheckpointIndex();
-    if (idx >= 0) items.push_back({static_cast<size_t>(idx), "Last Checkpoint"});
+bool StoryPlayer::restoreCheckpointByIndex(const dsn_device_info& dev, size_t cpIdx) {
+  const std::string cpTitle = (cpIdx < _saveStore.checkpoints().size())
+                                  ? _saveStore.checkpoints()[cpIdx].title
+                                  : std::string();
+  std::vector<uint8_t> snap;
+  std::vector<eenk::Paragraph> hist;
+  if (!_saveStore.loadCheckpointAndPrune(cpIdx, _fsOps, snap, hist) ||
+      !_runner.loadSnapshot(snap.data(), snap.size())) {
+    PerfLog::logf("RESTORE_CP FAIL idx=%u", static_cast<unsigned>(cpIdx));
+    PerfLog::flush();
+    return false;
   }
+
+  _history.clear();
+  invalidateWrapCache();
+  for (auto& p : hist) {
+    _history.push_back(std::move(p));
+    _wrappedHistory.emplace_back();
+  }
+  _pageHistory.clear();
+  _selectedChoice = 0;
+
+  // Step runner if it can_continue() (e.g. named # CHAPTER: <Title> or mid-turn
+  // # CHECKPOINT); for decision-point checkpoints (@autocheckpoint), stepTurn()
+  // emits 0 new paragraphs and simply collects the choices.
+  const size_t addedParas =
+      applyTurn(/*markPreviousOld=*/false, cpTitle.empty() ? nullptr : &cpTitle);
+  rebuildLayout(dev);
+
+  if (addedParas > 0) {
+    scrollToLatestTurn(dev);
+  } else {
+    const int vpH = std::max(1, viewportBottom(dev) - viewportTop());
+    _scrollY = std::max(0, _totalContentH - vpH);
+  }
+
+  saveProgress();
+  PerfLog::logf("RESTORE_CP ok=1 idx=%u added_paras=%u hist=%u choices=%u cps=%u",
+                static_cast<unsigned>(cpIdx), static_cast<unsigned>(addedParas),
+                static_cast<unsigned>(_history.size()),
+                static_cast<unsigned>(_choices.size()),
+                static_cast<unsigned>(_saveStore.checkpoints().size()));
+  PerfLog::flush();
+  return true;
+}
+
+bool StoryPlayer::runConfirmDialog(const dsn_device_info& dev, const char* title,
+                                   const std::string& message, const char* confirmLabel) const {
+  const int w = dev.width;
+  const int h = dev.height - static_cast<int>(dev.hint_height);
+  const int bodyH = dsn_line_height(DSN_FONT_BODY);
+  const int cardW = std::min(w - kMarginX * 2, 400);
+  const int innerW = cardW - 36;
+  const int lineStep = bodyH + 4;
+
+  // Wrap message lines (preserving blank-line paragraph breaks).
+  std::vector<std::string> msgLines;
+  size_t pos = 0;
+  while (pos <= message.size()) {
+    size_t nl = message.find('\n', pos);
+    std::string para = (nl == std::string::npos) ? message.substr(pos)
+                                                 : message.substr(pos, nl - pos);
+    if (para.empty()) {
+      msgLines.emplace_back();
+    } else {
+      std::vector<std::vector<eenk::StyledRun>> wrapped;
+      wrapNativeText(para, innerW, wrapped);
+      for (const auto& lr : wrapped) {
+        std::string plain;
+        for (const auto& r : lr) plain += r.text;
+        msgLines.push_back(std::move(plain));
+      }
+    }
+    if (nl == std::string::npos) break;
+    pos = nl + 1;
+  }
+
+  int msgH = 0;
+  for (const auto& ml : msgLines) {
+    msgH += ml.empty() ? (bodyH / 2) : lineStep;
+  }
+  const int btnH = std::max(48, bodyH + 20);
+  const int cardH = std::min(h - 32, 20 + bodyH + 14 + msgH + 22 + btnH + 20);
+  const int cardX = (w - cardW) / 2;
+  const int cardY = std::max(16, (h - cardH) / 2);
+
+  const int btnGap = 12;
+  const int btnW = (innerW - btnGap) / 2;
+  const int btnY = cardY + cardH - 20 - btnH;
+  const RectHit cancelRect = {cardX + 18, btnY, btnW, btnH};
+  const RectHit confirmRect = {cardX + 18 + btnW + btnGap, btnY, btnW, btnH};
+
+  int sel = 0;  // Default to Cancel (safe)
+
+  auto drawDlg = [&]() {
+    dsn_set_clip(0, 0, -1, -1);
+    dsn_back_button(0, 0, 0, 0);
+    dsn_clear();
+
+    dsn_stroke(cardX, cardY, cardW, cardH, DSN_BLACK, 2, 12, DSN_CORNERS_ALL);
+    drawTextClamped(cardX + 18, cardY + 16, innerW, bodyH, title ? title : "Confirm",
+                    DSN_FONT_BODY, DSN_ALIGN_CENTER, DSN_TEXT_BOLD);
+    dsn_line(cardX + 18, cardY + 16 + bodyH + 6, cardX + cardW - 18, cardY + 16 + bodyH + 6,
+             1, DSN_BLACK);
+
+    int ty = cardY + 16 + bodyH + 16;
+    for (const auto& ml : msgLines) {
+      if (ty + bodyH > btnY - 8) break;
+      if (ml.empty()) {
+        ty += bodyH / 2;
+      } else {
+        drawTextClamped(cardX + 18, ty, innerW, bodyH, ml, DSN_FONT_BODY, DSN_ALIGN_CENTER, 0);
+        ty += lineStep;
+      }
+    }
+
+    auto drawBtn = [&](const RectHit& r, const char* label, bool isSel) {
+      if (isSel) {
+        dsn_fill_round(r.x, r.y, r.w, r.h, DSN_BLACK, 8, DSN_CORNERS_ALL);
+      } else {
+        dsn_stroke(r.x, r.y, r.w, r.h, DSN_BLACK, 1, 8, DSN_CORNERS_ALL);
+      }
+      drawTextClamped(r.x + 8, r.y, r.w - 16, r.h, label,
+                      DSN_FONT_BODY, DSN_ALIGN_CENTER, isSel ? DSN_TEXT_INVERTED : 0);
+    };
+
+    drawBtn(cancelRect, "Cancel", sel == 0);
+    drawBtn(confirmRect, confirmLabel ? confirmLabel : "Confirm", sel == 1);
+
+    static const char kHints[] = "Cancel\nSelect\nLeft\nRight";
+    dsn_button_hints(kHints, static_cast<int>(sizeof(kHints) - 1));
+    dsn_refresh();
+  };
+
+  drawDlg();
+  for (;;) {
+    const unsigned ev = dsn_wait_event();
+    const unsigned type = DSN_EV_TYPE(ev);
+    if (type == DSN_EV_BACK) return false;
+    if (type == DSN_EV_PREV && sel != 0) {
+      sel = 0;
+      drawDlg();
+    } else if (type == DSN_EV_NEXT && sel != 1) {
+      sel = 1;
+      drawDlg();
+    } else if (type == DSN_EV_CONFIRM) {
+      return sel == 1;
+    } else if (type == DSN_EV_TAP) {
+      const int tx = static_cast<int>(DSN_EV_X(ev));
+      const int ty = static_cast<int>(DSN_EV_Y(ev));
+      if (hitContains(tx, ty, cancelRect.x, cancelRect.y, cancelRect.w, cancelRect.h)) {
+        return false;
+      }
+      if (hitContains(tx, ty, confirmRect.x, confirmRect.y, confirmRect.w, confirmRect.h)) {
+        return true;
+      }
+    }
+  }
+}
+
+bool StoryPlayer::runChapterPicker(const dsn_device_info& dev) {
+  std::vector<std::pair<size_t, std::string>> items;
   _saveStore.namedCheckpoints(items);
   if (items.empty()) return false;
 
-  int sel = 0;
+  // Match native eenk: start focused on the most recent chapter.
+  int sel = static_cast<int>(items.size()) - 1;
   const int w = dev.width;
   const int bodyH = dsn_line_height(DSN_FONT_BODY);
+  const int smallH = dsn_line_height(DSN_FONT_SMALL);
   const int barH = bodyH + 16;
   const int rowH = std::max(52, bodyH + 22);
+  const int rowGap = 10;
+  const int listTop = 8 + barH + 20;
+  const int listBottom = static_cast<int>(dev.height) - static_cast<int>(dev.hint_height) - 24;
+  const int rowsPerPage = std::max(1, (listBottom - listTop + rowGap) / (rowH + rowGap));
+  const int totalPages = (static_cast<int>(items.size()) + rowsPerPage - 1) / rowsPerPage;
 
   auto drawPicker = [&]() {
+    const int pageIdx = sel / rowsPerPage;
+    const int pageStart = pageIdx * rowsPerPage;
+    const int pageEnd = std::min(static_cast<int>(items.size()), pageStart + rowsPerPage);
+
     dsn_set_clip(0, 0, -1, -1);
     dsn_clear();
     const int arrowMidY = 8 + barH / 2;
@@ -889,24 +1204,38 @@ bool StoryPlayer::runCheckpointPicker(const dsn_device_info& dev) {
     dsn_line(kMarginX + 2, arrowMidY, kMarginX + 20, arrowMidY, 3, DSN_BLACK);
     dsn_back_button(0, 0, kMarginX + 44, 8 + barH);
 
-    drawTextClamped(kMarginX + 32, 8, w - kMarginX * 2 - 32, barH, "Checkpoints",
+    drawTextClamped(kMarginX + 32, 8, w - kMarginX * 2 - 96, barH, "Rewind to...",
                     DSN_FONT_BODY, DSN_ALIGN_LEFT, DSN_TEXT_BOLD);
-    dsn_line(kMarginX, 8 + barH, w - kMarginX, 8 + barH, 1, DSN_LIGHT_GRAY);
+    if (totalPages > 1) {
+      char pg[32];
+      std::snprintf(pg, sizeof(pg), "%d / %d", pageIdx + 1, totalPages);
+      drawTextClamped(w - kMarginX - 64, 8 + (barH - smallH) / 2, 64, smallH, pg,
+                      DSN_FONT_SMALL, DSN_ALIGN_RIGHT, 0);
+    }
+    dsn_line(kMarginX, 8 + barH, w - kMarginX, 8 + barH, 1, DSN_BLACK);
 
-    const int topY = 8 + barH + 16;
-    for (size_t i = 0; i < items.size(); ++i) {
-      const int y = topY + static_cast<int>(i) * (rowH + 10);
-      const bool isSel = (static_cast<int>(i) == sel);
+    if (pageIdx > 0) {
+      drawUpTriangle(w / 2, 8 + barH + 7);
+    }
+
+    for (int i = pageStart; i < pageEnd; ++i) {
+      const int y = listTop + (i - pageStart) * (rowH + rowGap);
+      const bool isSel = (i == sel);
       if (isSel) {
         dsn_fill_round(kMarginX, y, w - kMarginX * 2, rowH, DSN_BLACK, 8, DSN_CORNERS_ALL);
       } else {
         dsn_stroke(kMarginX, y, w - kMarginX * 2, rowH, DSN_BLACK, 1, 8, DSN_CORNERS_ALL);
       }
-      drawTextClamped(kMarginX + 16, y, w - kMarginX * 2 - 32, rowH, items[i].second,
+      drawTextClamped(kMarginX + 16, y, w - kMarginX * 2 - 32, rowH,
+                      items[static_cast<size_t>(i)].second,
                       DSN_FONT_BODY, DSN_ALIGN_LEFT, isSel ? DSN_TEXT_INVERTED : 0);
     }
 
-    static const char kHints[] = "Back\nLoad\nUp\nDown";
+    if (pageIdx + 1 < totalPages) {
+      drawDownTriangle(w / 2, listBottom + 7);
+    }
+
+    static const char kHints[] = "Back\nRewind\nUp\nDown";
     dsn_button_hints(kHints, static_cast<int>(sizeof(kHints) - 1));
     dsn_refresh();
   };
@@ -922,53 +1251,88 @@ bool StoryPlayer::runCheckpointPicker(const dsn_device_info& dev) {
     } else if (type == DSN_EV_NEXT && sel + 1 < static_cast<int>(items.size())) {
       ++sel;
       drawPicker();
+    } else if (type == DSN_EV_SWIPE_DOWN || type == DSN_EV_SWIPE_RIGHT) {
+      const int pageIdx = sel / rowsPerPage;
+      if (pageIdx > 0) {
+        sel = (pageIdx - 1) * rowsPerPage;
+        drawPicker();
+      }
+    } else if (type == DSN_EV_SWIPE_UP || type == DSN_EV_SWIPE_LEFT) {
+      const int pageIdx = sel / rowsPerPage;
+      if (pageIdx + 1 < totalPages) {
+        sel = (pageIdx + 1) * rowsPerPage;
+        drawPicker();
+      }
     } else if (type == DSN_EV_CONFIRM || type == DSN_EV_TAP) {
       int pick = sel;
       if (type == DSN_EV_TAP) {
         const int ty = static_cast<int>(DSN_EV_Y(ev));
-        const int topY = 8 + barH + 16;
+        const int pageIdx = sel / rowsPerPage;
+        const int pageStart = pageIdx * rowsPerPage;
+        const int pageEnd = std::min(static_cast<int>(items.size()), pageStart + rowsPerPage);
+        if (pageIdx > 0 && ty >= 8 + barH && ty < listTop) {
+          sel = (pageIdx - 1) * rowsPerPage;
+          drawPicker();
+          continue;
+        }
+        if (pageIdx + 1 < totalPages && ty >= listBottom) {
+          sel = (pageIdx + 1) * rowsPerPage;
+          drawPicker();
+          continue;
+        }
         pick = -1;
-        for (size_t i = 0; i < items.size(); ++i) {
-          const int y = topY + static_cast<int>(i) * (rowH + 10);
+        for (int i = pageStart; i < pageEnd; ++i) {
+          const int y = listTop + (i - pageStart) * (rowH + rowGap);
           if (ty >= y && ty < y + rowH) {
-            pick = static_cast<int>(i);
+            pick = i;
             break;
           }
         }
         if (pick < 0) continue;
+        sel = pick;
       }
-      std::vector<uint8_t> snap;
-      std::vector<eenk::Paragraph> hist;
-      if (_saveStore.loadCheckpointAndPrune(items[static_cast<size_t>(pick)].first, _fsOps, snap, hist) &&
-          _runner.loadSnapshot(snap.data(), snap.size())) {
-        _history.clear();
-        invalidateWrapCache();
-        for (auto& p : hist) {
-          _history.push_back(std::move(p));
-          _wrappedHistory.emplace_back();
-        }
-        _runner.collectChoices(_choices);
-        _storyEnded = _choices.empty();
-        _selectedChoice = 0;
-        _scrollY = 0;
-        _pageHistory.clear();
-        saveProgress();
-        rebuildLayout(dev);
+
+      const auto& chosenItem = items[static_cast<size_t>(pick)];
+      const std::string msg =
+          "Rewind to \"" + chosenItem.second + "\"?\n\nProgress after this point will be lost.";
+      if (!runConfirmDialog(dev, "Confirm Rewind", msg, "Rewind")) {
+        drawPicker();
+        continue;
+      }
+      if (restoreCheckpointByIndex(dev, chosenItem.first)) {
         return true;
       }
-      return false;
+      drawPicker();
     }
   }
 }
 
 // Returns true if the player should exit back to the Library.
 bool StoryPlayer::runStoryMenu(const dsn_device_info& dev) {
+  enum class MenuAction {
+    Resume,
+    RewindLast,
+    RewindNamed,
+    Restart,
+    BackToLibrary,
+  };
+
   std::vector<std::string> options;
-  options.push_back("Resume Story");
-  const bool hasCps = _saveStore.hasUnnamedCheckpoint() || _saveStore.hasNamedCheckpoints();
-  if (hasCps) options.push_back("Load Checkpoint");
-  options.push_back("Restart Story");
-  options.push_back("Back to Library");
+  std::vector<MenuAction> actions;
+  auto addOption = [&](const char* label, MenuAction act) {
+    options.emplace_back(label);
+    actions.push_back(act);
+  };
+
+  addOption("Resume Story", MenuAction::Resume);
+  if (_saveStore.hasUnnamedCheckpoint()) {
+    addOption("Rewind to last checkpoint", MenuAction::RewindLast);
+  }
+  if (_saveStore.hasNamedCheckpoints()) {
+    addOption("Rewind to...", MenuAction::RewindNamed);
+  }
+  addOption("Restart Story", MenuAction::Restart);
+  addOption("Back to Library", MenuAction::BackToLibrary);
 
   int sel = 0;
   const int w = dev.width;
@@ -987,7 +1351,7 @@ bool StoryPlayer::runStoryMenu(const dsn_device_info& dev) {
 
     drawTextClamped(kMarginX + 32, 8, w - kMarginX * 2 - 32, barH, "Story Menu",
                     DSN_FONT_BODY, DSN_ALIGN_LEFT, DSN_TEXT_BOLD);
-    dsn_line(kMarginX, 8 + barH, w - kMarginX, 8 + barH, 1, DSN_LIGHT_GRAY);
+    dsn_line(kMarginX, 8 + barH, w - kMarginX, 8 + barH, 1, DSN_BLACK);
 
     const int topY = 8 + barH + 16;
     for (size_t i = 0; i < options.size(); ++i) {
@@ -1032,21 +1396,48 @@ bool StoryPlayer::runStoryMenu(const dsn_device_info& dev) {
           }
         }
         if (pick < 0) continue;
+        sel = pick;
       }
 
-      const std::string& chosen = options[static_cast<size_t>(pick)];
-      if (chosen == "Resume Story") return false;
-      if (chosen == "Load Checkpoint") {
-        if (runCheckpointPicker(dev)) return false;
-        drawMenu();
-      } else if (chosen == "Restart Story") {
-        _saveStore.clearAll(_fsOps);
-        startFresh();
-        rebuildLayout(dev);
-        return false;
-      } else if (chosen == "Back to Library") {
-        saveProgress();
-        return true;
+      switch (actions[static_cast<size_t>(pick)]) {
+        case MenuAction::Resume:
+          return false;
+
+        case MenuAction::RewindLast: {
+          if (runConfirmDialog(
+                  dev, "Confirm Rewind",
+                  "Rewind to the last checkpoint?\n\nCurrent progress will be lost.",
+                  "Rewind")) {
+            const int cpIdx = _saveStore.unnamedCheckpointIndex();
+            if (cpIdx >= 0 && restoreCheckpointByIndex(dev, static_cast<size_t>(cpIdx))) {
+              return false;
+            }
+          }
+          drawMenu();
+          break;
+        }
+
+        case MenuAction::RewindNamed:
+          if (runChapterPicker(dev)) return false;
+          drawMenu();
+          break;
+
+        case MenuAction::Restart:
+          if (runConfirmDialog(
+                  dev, "Confirm Restart",
+                  "Restart story from the beginning?\n\nProgress and checkpoints will be lost.",
+                  "Restart")) {
+            _saveStore.clearAll(_fsOps);
+            startFresh();
+            rebuildLayout(dev);
+            return false;
+          }
+          drawMenu();
+          break;
+
+        case MenuAction::BackToLibrary:
+          saveProgress();
+          return true;
       }
     }
   }
@@ -1162,7 +1553,8 @@ bool StoryPlayer::run(const dsn_device_info& dev, const std::string& storyBinPat
         const int tx = static_cast<int>(DSN_EV_X(ev));
         const int ty = static_cast<int>(DSN_EV_Y(ev));
 
-        if (hitContains(tx, ty, _menuBtnRect.x, _menuBtnRect.y, _menuBtnRect.w, _menuBtnRect.h)) {
+        if (hitContains(tx, ty, _menuBtnRect.x, _menuBtnRect.y, _menuBtnRect.w, _menuBtnRect.h) ||
+            hitContains(tx, ty, _endMenuBtnRect.x, _endMenuBtnRect.y, _endMenuBtnRect.w, _endMenuBtnRect.h)) {
           if (runStoryMenu(dev)) return true;
           draw(dev);
           if (_needsSave) {
@@ -1185,8 +1577,19 @@ bool StoryPlayer::run(const dsn_device_info& dev, const std::string& storyBinPat
         }
         if (picked) break;
 
+        // Tapping the bottom chevron strip always pages forward when more content is below.
+        const int vpBot = viewportBottom(dev);
+        const int bottomLimit = static_cast<int>(dev.height) - static_cast<int>(dev.hint_height);
+        if (ty >= vpBot && ty < bottomLimit) {
+          if (_scrollY < maxScroll) {
+            pageForward(dev);
+            draw(dev);
+          }
+          break;
+        }
+
         // Tap left third = previous page; tap right two-thirds = next page
-        if (ty >= viewportTop() && ty < viewportBottom(dev)) {
+        if (ty >= viewportTop() && ty < vpBot) {
           if (tx < static_cast<int>(dev.width) / 3) {
             pageBackward(dev);
           } else {

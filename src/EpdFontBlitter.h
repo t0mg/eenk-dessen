@@ -90,8 +90,9 @@ class EpdFontFamilyBlitter {
 
   // Composite a sequence of styled runs onto the 1-bit line buffer and blit
   // it at (x, y) in a single dsn_bitmap() call (`color` = DSN_BLACK or DSN_WHITE).
+  // When `halftone` is true, applies a 50% checkerboard mask to dim older turns.
   void drawRuns(int x, int y, int maxWidth, const std::vector<eenk::StyledRun>& runs,
-                int color = 1 /* DSN_BLACK */);
+                int color = 1 /* DSN_BLACK */, bool halftone = false);
 
   // Convenience for drawing a single styled string.
   void drawText(int x, int y, int maxWidth, const char* text, size_t len,
