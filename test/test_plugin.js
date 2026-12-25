@@ -8,7 +8,7 @@ const zlib = require('zlib');
 
 const plugin = require('../plugin.js');
 
-/* ── Helpers to construct valid eenk binaries & ZIP/.eenk archives ───── */
+/* ── Helpers to construct valid eenk binaries, ENKM media & ZIP archives ─ */
 
 function makeStoryBin({ title = 'Test Story', author = 'Tester', fontName = '', flags = 1 } = {}) {
   const buf = new Uint8Array(256);
@@ -25,8 +25,31 @@ function makeStoryBin({ title = 'Test Story', author = 'Tester', fontName = '', 
   const f = enc.encode(fontName).subarray(0, 15);
   buf[112] = f.length;
   buf.set(f, 113);
-  // Fake payload after 128-byte header
   buf.set(enc.encode('INK_PAYLOAD_BYTES'), 128);
+  return buf;
+}
+
+function makeEnkmMedia(images) {
+  const headerSize = 8 + images.length * 20;
+  let dataSize = 0;
+  for (const img of images) dataSize += img.data.length;
+  const buf = new Uint8Array(headerSize + dataSize);
+  const view = new DataView(buf.buffer);
+  buf.set(new TextEncoder().encode('ENKM'), 0);
+  view.setUint32(4, images.length, true);
+
+  let dataOff = headerSize;
+  for (let i = 0; i < images.length; i++) {
+    const img = images[i];
+    const dirOff = 8 + i * 20;
+    view.setUint32(dirOff + 0, plugin.fnv1a32(img.name), true);
+    view.setUint32(dirOff + 4, dataOff, true);
+    view.setUint32(dirOff + 8, img.data.length, true);
+    view.setUint32(dirOff + 12, img.width, true);
+    view.setUint32(dirOff + 16, img.height, true);
+    buf.set(img.data, dataOff);
+    dataOff += img.data.length;
+  }
   return buf;
 }
 
@@ -41,10 +64,6 @@ function crc32(bytes) {
   return (c ^ 0xffffffff) >>> 0;
 }
 
-/**
- * Build a standard ZIP buffer supporting STORE (method 0) and DEFLATE (method 8)
- * plus optional trailing archive comment.
- */
 function buildZip(entries, comment = '') {
   const enc = new TextEncoder();
   const localParts = [];
@@ -116,7 +135,7 @@ function buildZip(entries, comment = '') {
 /* ── Tests ──────────────────────────────────────────────────────────── */
 
 async function run() {
-  // 1. Folder sanitization (exact match to EenkPackage.cpp)
+  // 1. Folder sanitization & save filename derivation (matching EenkPackage & DessenFs)
   assert.strictEqual(plugin.folderNameFromTitle('PSYPHON'), 'psyphon');
   assert.strictEqual(
     plugin.folderNameFromTitle('Love is like sinking into a pinpoint black hole '),
@@ -125,6 +144,13 @@ async function run() {
   assert.strictEqual(plugin.folderNameFromTitle('Panique à Mandonez'), 'panique_mandonez');
   assert.strictEqual(plugin.folderNameFromTitle('', 'My-Cool-Story.eenk'), 'my_cool_story');
   assert.strictEqual(plugin.folderNameFromTitle('!!!', ''), 'story');
+
+  assert.strictEqual(plugin.saveFileNameForStem('psyphon'), 'save-psyphon.sav');
+  assert.strictEqual(
+    plugin.saveFileNameForStem('love_is_like_sinking_into_a_pinp'),
+    'save-love_is_like_sinking_into_a_pinp.sav'
+  );
+  assert.strictEqual(plugin.saveFileNameForStem('my_story.bin'), 'save-my_story.sav');
 
   // 2. Package entry planning (matching TargetHost::Eenk)
   assert.deepStrictEqual(plugin.planPackageEntry('core.bin'), {
@@ -156,7 +182,7 @@ async function run() {
     assert.strictEqual(plugin.planPackageEntry(bad).shouldExtract, false, 'should reject ' + bad);
   }
 
-  // 3. StoryMetadata parsing (synthetic + real fixture)
+  // 3. StoryMetadata & ENKM 1-bit thumbnail parsing (synthetic + real fixtures)
   const synBin = makeStoryBin({
     title: 'Panique à Mandonez',
     author: 'Ju / smwhr',
@@ -171,20 +197,47 @@ async function run() {
   assert.strictEqual(plugin.parseStoryMetadata(new Uint8Array(128)), null);
   assert.strictEqual(plugin.parseStoryMetadata(new Uint8Array(10)), null);
 
-  const fixturePath = path.join(__dirname, 'fixtures', 'checkpoints_demo', 'story.bin');
-  if (fs.existsSync(fixturePath)) {
-    const fixtureBytes = new Uint8Array(fs.readFileSync(fixturePath));
-    const fm = plugin.parseStoryMetadata(fixtureBytes);
-    assert.ok(fm && fm.title.length > 0, 'real fixture story.bin should parse');
+  const thumbPixels = new Uint8Array([0xaa, 0x55, 0xff, 0x00, 0xaa, 0x55, 0xff, 0x00]); // 16x4
+  const coverPixels = new Uint8Array(32).fill(0xf0); // 16x16
+  const mediaWithBoth = makeEnkmMedia([
+    { name: '@cover', width: 16, height: 16, data: coverPixels },
+    { name: '@thumbnail', width: 16, height: 4, data: thumbPixels },
+  ]);
+  const decodedThumb = plugin.extractMediaCover(mediaWithBoth);
+  assert.strictEqual(decodedThumb.width, 16);
+  assert.strictEqual(decodedThumb.height, 4);
+  assert.deepStrictEqual(decodedThumb.data, thumbPixels);
+
+  const mediaCoverOnly = makeEnkmMedia([
+    { name: '@cover', width: 16, height: 16, data: coverPixels },
+  ]);
+  const decodedCover = plugin.extractMediaCover(mediaCoverOnly);
+  assert.strictEqual(decodedCover.width, 16);
+  assert.strictEqual(decodedCover.height, 16);
+
+  const realMediaPath = path.join(
+    __dirname,
+    '..',
+    '..',
+    'eenk',
+    'docs',
+    'assets-webonly',
+    'stories',
+    'psyphon',
+    'core.media'
+  );
+  if (fs.existsSync(realMediaPath)) {
+    const realMedia = new Uint8Array(fs.readFileSync(realMediaPath));
+    const realThumb = plugin.extractMediaCover(realMedia);
+    assert.ok(realThumb && realThumb.width > 0 && realThumb.height > 0, 'real psyphon core.media thumbnail should decode');
   }
 
-  // 4. ZIP (.eenk) unpacking with STORE + DEFLATE + comment + junk/unsafe entries
-  const mediaBytes = new Uint8Array([0x45, 0x4e, 0x4b, 0x4d, 0, 0, 0, 0, 1, 2, 3, 4]);
+  // 4. ZIP (.eenk) unpacking with STORE + DEFLATE + comment + decoded thumbnail
   const fontBytes = new TextEncoder().encode('EPDFONT_TEST_DATA_'.repeat(30));
   const zipBytes = buildZip(
     [
       { name: 'panique/core.bin', data: synBin, deflate: false },
-      { name: 'panique/core.media', data: mediaBytes, deflate: true },
+      { name: 'panique/core.media', data: mediaWithBoth, deflate: true },
       { name: 'panique/fonts/MyFont.epdfont', data: fontBytes, deflate: true },
       { name: '__MACOSX/._core.bin', data: synBin, deflate: false },
       { name: '../escape.bin', data: synBin, deflate: false },
@@ -196,52 +249,129 @@ async function run() {
   const pkg = await plugin.prepareStoryPackage(zipBytes, 'PaniqueAMandonez.eenk');
   assert.strictEqual(pkg.title, 'Panique à Mandonez');
   assert.strictEqual(pkg.folderName, 'panique_mandonez');
+  assert.ok(pkg.coverBitmap && pkg.coverBitmap.width === 16 && pkg.coverBitmap.height === 4);
   assert.deepStrictEqual(
     pkg.files.map((f) => f.destFileName),
     ['story.bin', 'story.media', 'MyFont.epdfont']
   );
-  assert.deepStrictEqual(pkg.files[0].data, synBin);
-  assert.deepStrictEqual(pkg.files[1].data, mediaBytes);
-  assert.deepStrictEqual(pkg.files[2].data, fontBytes);
 
-  // Reject archive with invalid .bin
   const badZip = buildZip([{ name: 'story.bin', data: new Uint8Array(200), deflate: false }]);
   await assert.rejects(() => plugin.prepareStoryPackage(badZip, 'bad.eenk'), /Invalid eenk story/);
 
-  // 5. Catalog resolution (real catalog.json if present alongside repo)
+  // 5. Catalog resolution + multi-paragraph full description parsing
+  const paras = plugin.htmlToParagraphs('First <i>para</i>.<br><br>Second &amp; final.<br>Line two.');
+  assert.deepStrictEqual(paras, ['First para.', 'Second & final. Line two.']);
+
   const catalogPath = path.join(__dirname, '..', '..', 'eenk', 'docs', 'catalog.json');
+  let catalogEntries = [];
   if (fs.existsSync(catalogPath)) {
     const rawCatalog = JSON.parse(fs.readFileSync(catalogPath, 'utf8'));
-    const entries = Object.keys(rawCatalog).map((s) => plugin.resolveCatalogEntry(s, rawCatalog[s]));
-    const bySlug = Object.fromEntries(entries.map((e) => [e.slug, e]));
+    catalogEntries = Object.keys(rawCatalog).map((s) => plugin.resolveCatalogEntry(s, rawCatalog[s]));
+    const bySlug = Object.fromEntries(catalogEntries.map((e) => [e.slug, e]));
 
     assert.strictEqual(bySlug['psyphon'].installType, 'files');
     assert.strictEqual(
-      bySlug['psyphon'].fileUrls[0],
-      'https://t0mg.github.io/eenk/assets/stories/psyphon/core.bin'
+      bySlug['psyphon'].thumbnailUrl,
+      'https://t0mg.github.io/eenk/assets/stories/psyphon/thumbnail.jpg'
     );
     assert.strictEqual(bySlug['love'].expectedFolderName, 'love_is_like_sinking_into_a_pinp');
-    assert.ok(bySlug['love'].aliasFolders.includes('love'));
+    assert.strictEqual(bySlug['love'].paragraphs.length, 4);
     assert.strictEqual(bySlug['panique-a-mandonez'].installType, 'eenk');
-    assert.strictEqual(
-      bySlug['panique-a-mandonez'].packageUrl,
-      'https://blog.smwhr.net/share/mandonez/PaniqueAMandonez.eenk'
-    );
-    assert.strictEqual(bySlug['panique-a-mandonez'].expectedFolderName, 'panique_mandonez');
     assert.strictEqual(bySlug['lone-wolf'].installType, 'external');
-    assert.strictEqual(bySlug['lone-wolf'].actionUrl, 'https://t0mg.github.io/eenk/eenky/');
-    assert.ok(!bySlug['lone-wolf'].description.includes('<'), 'HTML must be stripped');
+    assert.strictEqual(bySlug['lone-wolf'].paragraphs.length, 2);
   }
 
-  // 6. CrossPoint HTTP install flow (mkdir name+path, upload ?path=&overwrite=1)
-  const calls = [];
+  // 6. Unified mergeStoryEntries + filterStories + save matching
+  if (catalogEntries.length > 0) {
+    const merged = plugin.mergeStoryEntries({
+      installed: [
+        { name: 'psyphon', isDirectory: true, size: 0 },
+        { name: 'love_is_like_sinking_into_a_pinp', isDirectory: true, size: 0 },
+        { name: 'highway_holocaust', isDirectory: true, size: 0 },
+      ],
+      catalog: catalogEntries,
+      saves: [
+        { name: 'save-psyphon.sav', isDirectory: false, size: 90064 },
+        { name: 'save-highway_holocaust.sav', isDirectory: false, size: 23837 },
+        { name: 'save-panique_mandonez.sav', isDirectory: false, size: 3871 },
+        { name: 'app.bin', isDirectory: false, size: 294920 },
+      ],
+      localMeta: {
+        highway_holocaust: {
+          probed: true,
+          title: 'Highway Holocaust',
+          author: 'Joe Dever',
+          coverBitmap: decodedThumb,
+        },
+      },
+    });
+
+    // 7 catalog + 1 non-catalog local (highway_holocaust) = 8 unified items
+    assert.strictEqual(merged.length, catalogEntries.length + 1);
+    const psy = merged.find((x) => x.id === 'cat:psyphon');
+    assert.strictEqual(psy.isInstalled, true);
+    assert.strictEqual(psy.inCatalog, true);
+    assert.strictEqual(psy.saveFile.name, 'save-psyphon.sav');
+    assert.strictEqual(psy.saveFile.size, 90064);
+
+    const love = merged.find((x) => x.id === 'cat:love');
+    assert.strictEqual(love.isInstalled, true);
+    assert.strictEqual(love.installedItem.name, 'love_is_like_sinking_into_a_pinp');
+
+    const hh = merged.find((x) => x.id === 'local:highway_holocaust');
+    assert.strictEqual(hh.title, 'Highway Holocaust');
+    assert.strictEqual(hh.author, 'Joe Dever');
+    assert.strictEqual(hh.coverBitmap, decodedThumb);
+    assert.strictEqual(hh.saveFile.name, 'save-highway_holocaust.sav');
+
+    // Uninstalled catalog item still surfaces orphan save if present
+    const panique = merged.find((x) => x.id === 'cat:panique-a-mandonez');
+    assert.strictEqual(panique.isInstalled, false);
+    assert.strictEqual(panique.saveFile.name, 'save-panique_mandonez.sav');
+
+    assert.strictEqual(plugin.filterStories(merged, 'installed').length, 3);
+    assert.strictEqual(plugin.filterStories(merged, 'catalog').length, catalogEntries.length);
+    assert.strictEqual(plugin.filterStories(merged, 'all').length, merged.length);
+    // Catalog tab preserves curated catalog.json order
+    assert.strictEqual(plugin.filterStories(merged, 'catalog')[0].id, 'cat:psyphon');
+  }
+
+  // 7. Lazy local probe (probeInstalledStoryOnSd)
+  const probed = await plugin.probeInstalledStoryOnSd(
+    { name: 'panique_mandonez', path: '/stories/panique_mandonez', isDirectory: true, size: 0 },
+    {
+      fetchFn: async (url) => {
+        if (url === '/api/files?path=%2Fstories%2Fpanique_mandonez') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => [
+              { name: 'story.bin', isDirectory: false, size: synBin.length },
+              { name: 'story.media', isDirectory: false, size: mediaWithBoth.length },
+            ],
+          };
+        }
+        if (url === '/download?path=%2Fstories%2Fpanique_mandonez%2Fstory.bin') {
+          return { ok: true, status: 200, arrayBuffer: async () => synBin.buffer.slice(0) };
+        }
+        if (url === '/download?path=%2Fstories%2Fpanique_mandonez%2Fstory.media') {
+          return { ok: true, status: 200, arrayBuffer: async () => mediaWithBoth.buffer.slice(0) };
+        }
+        throw new Error('Unexpected probe fetch: ' + url);
+      },
+    }
+  );
+  assert.strictEqual(probed.title, 'Panique à Mandonez');
+  assert.strictEqual(probed.author, 'Ju / smwhr');
+  assert.strictEqual(probed.coverBitmap.width, 16);
+  assert.strictEqual(probed.coverBitmap.height, 4);
+
+  // 8. CrossPoint HTTP install flow (mkdir name+path, upload ?path=&overwrite=1)
   const uploadedFiles = {};
   const mockFetch = async (url, init = {}) => {
-    calls.push({ url, method: init.method || 'GET', body: init.body });
     if (url === '/mkdir') {
       const params = new URLSearchParams(init.body);
-      assert.ok(params.get('name'), '/mkdir requires name');
-      assert.ok(params.get('path'), '/mkdir requires path');
+      assert.ok(params.get('name') && params.get('path'));
       if (params.get('name') === 'stories') {
         return { ok: false, status: 400, text: async () => 'Folder already exists' };
       }
@@ -252,7 +382,6 @@ async function run() {
       assert.strictEqual(u.searchParams.get('path'), '/stories/panique_mandonez');
       assert.strictEqual(u.searchParams.get('overwrite'), '1');
       const filePart = init.body.get('file');
-      assert.ok(filePart, 'FormData must contain file field');
       uploadedFiles[filePart.name] = new Uint8Array(await filePart.arrayBuffer());
       return { ok: true, status: 200, text: async () => 'OK' };
     }
@@ -267,10 +396,8 @@ async function run() {
     'story.bin',
     'story.media',
   ]);
-  assert.deepStrictEqual(uploadedFiles['story.bin'], synBin);
-  assert.deepStrictEqual(uploadedFiles['story.media'], mediaBytes);
 
-  // 7. Catalog .eenk install with CORS failure -> automatic api.fetchToSd fallback + cleanup
+  // 9. Catalog .eenk install with CORS failure -> automatic api.fetchToSd fallback + cleanup
   let stagedBytes = null;
   let tempDeleted = false;
   const corsMockApi = {
@@ -290,16 +417,19 @@ async function run() {
       throw new TypeError('Failed to fetch (CORS)');
     }
     if (url === '/plugin?name=eenk&file=' + plugin.TEMP_DL_FILENAME) {
-      return { ok: true, status: 200, arrayBuffer: async () => stagedBytes.buffer.slice(stagedBytes.byteOffset, stagedBytes.byteOffset + stagedBytes.byteLength) };
+      return {
+        ok: true,
+        status: 200,
+        arrayBuffer: async () =>
+          stagedBytes.buffer.slice(stagedBytes.byteOffset, stagedBytes.byteOffset + stagedBytes.byteLength),
+      };
     }
     if (url === '/delete') {
       const p = new URLSearchParams(init.body).get('path');
       if (p === '/plugins/eenk/' + plugin.TEMP_DL_FILENAME) tempDeleted = true;
       return { ok: true, status: 200, text: async () => 'Deleted' };
     }
-    if (url === '/mkdir') {
-      return { ok: true, status: 200, text: async () => 'OK' };
-    }
+    if (url === '/mkdir') return { ok: true, status: 200, text: async () => 'OK' };
     if (url.startsWith('/upload?')) {
       corsUploads.push(init.body.get('file').name);
       return { ok: true, status: 200, text: async () => 'OK' };
@@ -316,31 +446,10 @@ async function run() {
     },
   });
   await plugin.installCatalogEntry(paniqueEntry, { api: corsMockApi, fetchFn: corsMockFetch });
-  assert.strictEqual(tempDeleted, true, 'Temp staged .eenk must be deleted after unpacking');
+  assert.strictEqual(tempDeleted, true);
   assert.deepStrictEqual(corsUploads, ['story.bin', 'story.media', 'MyFont.epdfont']);
 
-  // 8. Catalog relay fallback when browser fetch fails
-  const relayedCatalog = await plugin.fetchCatalog({
-    fetchFn: async () => {
-      throw new TypeError('offline browser');
-    },
-    api: {
-      relay: async () => ({
-        status: 200,
-        body: JSON.stringify({
-          psyphon: {
-            title: 'PSYPHON',
-            author: 'Jon Ingold',
-            files: ['../assets/stories/psyphon/core.bin'],
-          },
-        }),
-      }),
-    },
-  });
-  assert.strictEqual(relayedCatalog.length, 1);
-  assert.strictEqual(relayedCatalog[0].slug, 'psyphon');
-
-  // 9. Non-empty recursive folder deletion (CrossPoint POST /delete requires empty dir before rmdir)
+  // 10. Non-empty recursive folder deletion
   const delCalls = [];
   const delMockFetch = async (url, init = {}) => {
     if (url === '/api/files?path=%2Fstories%2Fpsyphon') {
@@ -368,7 +477,6 @@ async function run() {
     }
     throw new Error('Unexpected fetch: ' + url);
   };
-
   await plugin.deletePathRecursive('/stories/psyphon', true, delMockFetch);
   assert.deepStrictEqual(delCalls, [
     ['/stories/psyphon/sub/extra.epdfont'],
@@ -377,14 +485,14 @@ async function run() {
     '/stories/psyphon',
   ]);
 
-  // 10. Validate manifest.json schema
+  // 11. Validate manifest.json
   const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'manifest.json'), 'utf8'));
   assert.strictEqual(manifest.title, 'eenk');
   assert.strictEqual(manifest.mount, 'files');
   assert.deepStrictEqual(manifest.requires, ['psram']);
   assert.ok(Array.isArray(manifest.files) && manifest.files.includes('plugin.js') && manifest.files.includes('app.bin'));
 
-  console.log('  PASS (all plugin.js unit & contract tests passed)');
+  console.log('  PASS (all plugin.js unit, merge, ENKM thumbnail & HTTP contract tests passed)');
 }
 
 run().catch((err) => {

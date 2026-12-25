@@ -1,14 +1,17 @@
 /**
  * plugin.js — eenk Story Manager for CrossPoint Reader WebUI (mount: "files")
  *
- * Lets users:
- *   1. Drag-and-drop or pick .eenk story packages (ZIP archives) and unpack
- *      them directly into /stories/<folder>/ on the SD card during transfer.
- *      Also accepts raw .bin + sidecar (.media, .epdfont) files.
- *   2. Browse and 1-click install stories from the official eenk catalog
- *      (loose-file stories and external .eenk packages, with device-side
- *      fetchToSd fallback when a host omits CORS headers).
- *   3. Inspect and remove installed stories in /stories/.
+ * Features:
+ *   - Compact drag-and-drop / file picker for .eenk packages (ZIP) and raw
+ *     .bin + sidecar (.media, .epdfont) files, unpacking straight to /stories/<folder>/.
+ *   - Unified story list merging installed /stories/ entries with the official
+ *     eenk catalog, with Installed / Catalog / All filter tabs.
+ *   - Catalog thumbnails + 1-bit ENKM .media thumbnail decoding (immediately on
+ *     upload, and lazily on expand for existing local stories).
+ *   - Click-to-expand rows showing the complete untruncated description, folder
+ *     link, story website, save file download, reinstall, and delete actions.
+ *   - Automatic save detection in the plugin directory (save-<folder>.sav) with
+ *     1-click download via CrossPoint's /plugin endpoint.
  *
  * Pure helpers are exported on `module.exports` under Node.js for unit testing.
  */
@@ -19,8 +22,19 @@
   const CATALOG_BASE_URL = 'https://t0mg.github.io/eenk/stories/';
   const STORIES_DIR = '/stories';
   const TEMP_DL_FILENAME = 'eenk_dl_tmp.bin';
+  const MAX_PROBE_BIN_BYTES = 2 * 1024 * 1024;
+  const MAX_PROBE_MEDIA_BYTES = 1536 * 1024;
 
-  /* ── String & metadata helpers (matching EenkCore EenkPackage/EenkMeta) ── */
+  /* ── String, hash & metadata helpers (matching EenkCore) ────────────── */
+
+  function fnv1a32(str) {
+    let hash = 2166136261;
+    for (let i = 0; i < str.length; i++) {
+      hash ^= str.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    return hash >>> 0;
+  }
 
   function sanitizeSlug(raw) {
     if (!raw) return '';
@@ -35,12 +49,20 @@
     const slug = sanitizeSlug(title);
     if (slug) return slug;
     if (fallbackStem) {
-      let stem = String(fallbackStem);
-      stem = stem.replace(/\.(eenk|zip|bin)$/i, '');
+      const stem = String(fallbackStem).replace(/\.(eenk|zip|bin)$/i, '');
       const fallback = sanitizeSlug(stem);
       if (fallback) return fallback;
     }
     return 'story';
+  }
+
+  /**
+   * Derive the save filename used by eenk-dessen (DessenFs.cpp::makeAppSavePath).
+   */
+  function saveFileNameForStem(folderOrBinName) {
+    const stem = String(folderOrBinName || '').replace(/\.bin$/i, '');
+    const clean = stem.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'story';
+    return 'save-' + clean + '.sav';
   }
 
   function hasUnsafeComponent(entryPath) {
@@ -50,7 +72,7 @@
     for (let i = 0; i < parts.length; i++) {
       const seg = parts[i];
       if (seg === '..') return true;
-      if (seg === '' && i < parts.length - 1) return true; // double slash
+      if (seg === '' && i < parts.length - 1) return true;
     }
     return false;
   }
@@ -90,10 +112,10 @@
     if (bytes.length < 128) return null;
 
     if (
-      bytes[0] !== 0x65 || // 'e'
-      bytes[1] !== 0x65 || // 'e'
-      bytes[2] !== 0x6e || // 'n'
-      bytes[3] !== 0x6b    // 'k'
+      bytes[0] !== 0x65 ||
+      bytes[1] !== 0x65 ||
+      bytes[2] !== 0x6e ||
+      bytes[3] !== 0x6b
     ) {
       return null;
     }
@@ -129,6 +151,88 @@
     };
   }
 
+  /**
+   * Decode the 1-bit @thumbnail (or fallback @cover) bitmap from an ENKM .media sidecar.
+   * Bit polarity: MSB-first, 1 = white (255), 0 = black ink (0).
+   */
+  function extractMediaCover(input) {
+    if (!input) return null;
+    const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+    if (bytes.length < 28) return null;
+    if (
+      bytes[0] !== 0x45 || // 'E'
+      bytes[1] !== 0x4e || // 'N'
+      bytes[2] !== 0x4b || // 'K'
+      bytes[3] !== 0x4d    // 'M'
+    ) {
+      return null;
+    }
+
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const numEntries = Math.min(view.getUint32(4, true), 512);
+    const thumbHash = fnv1a32('@thumbnail');
+    const coverHash = fnv1a32('@cover');
+
+    let thumbEntry = null;
+    let coverEntry = null;
+    let offset = 8;
+
+    for (let i = 0; i < numEntries; i++) {
+      if (offset + 20 > bytes.length) break;
+      const hash = view.getUint32(offset, true);
+      const blobOffset = view.getUint32(offset + 4, true);
+      const size = view.getUint32(offset + 8, true);
+      const width = view.getUint32(offset + 12, true);
+      const height = view.getUint32(offset + 16, true);
+      if (hash === thumbHash) {
+        thumbEntry = { offset: blobOffset, size, width, height };
+      } else if (hash === coverHash) {
+        coverEntry = { offset: blobOffset, size, width, height };
+      }
+      offset += 20;
+    }
+
+    const target = thumbEntry || coverEntry;
+    if (!target || target.width === 0 || target.height === 0) return null;
+    if (target.width > 1024 || target.height > 1024) return null;
+    const rowBytes = Math.ceil(target.width / 8);
+    const minBytes = rowBytes * target.height;
+    if (target.size < minBytes || target.offset + target.size > bytes.length) return null;
+
+    return {
+      width: target.width,
+      height: target.height,
+      data: bytes.slice(target.offset, target.offset + minBytes),
+    };
+  }
+
+  function render1BitCoverToCanvas(canvas, cover) {
+    if (!canvas || !cover) return;
+    const { width, height, data } = cover;
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    const imgData = ctx.createImageData(width, height);
+    const pixels = imgData.data;
+    const rowBytes = Math.ceil(width / 8);
+
+    for (let y = 0; y < height; y++) {
+      const rowOff = y * rowBytes;
+      for (let x = 0; x < width; x++) {
+        const byteVal = data[rowOff + (x >> 3)];
+        const isWhite = (byteVal & (1 << (7 - (x & 7)))) !== 0;
+        const v = isWhite ? 255 : 0;
+        const idx = (y * width + x) * 4;
+        pixels[idx] = v;
+        pixels[idx + 1] = v;
+        pixels[idx + 2] = v;
+        pixels[idx + 3] = 255;
+      }
+    }
+    ctx.putImageData(imgData, 0, 0);
+  }
+
   function formatSize(bytes) {
     if (!Number.isFinite(bytes) || bytes < 0) return '';
     if (bytes === 0) return '0 B';
@@ -142,19 +246,33 @@
     return (idx === 0 ? String(Math.round(val)) : val.toFixed(1)) + ' ' + units[idx];
   }
 
-  function stripHtmlToText(html) {
-    if (!html) return '';
-    return String(html)
-      .replace(/<br\s*\/?>/gi, ' ')
-      .replace(/<[^>]*>/g, '')
+  function decodeEntities(str) {
+    return String(str || '')
       .replace(/&nbsp;/gi, ' ')
       .replace(/&amp;/gi, '&')
       .replace(/&lt;/gi, '<')
       .replace(/&gt;/gi, '>')
       .replace(/&quot;/gi, '"')
-      .replace(/&#39;/gi, "'")
-      .replace(/\s+/g, ' ')
-      .trim();
+      .replace(/&#39;/gi, "'");
+  }
+
+  function htmlToParagraphs(html) {
+    if (!html) return [];
+    const chunks = String(html).split(/<br\s*\/?>\s*<br\s*\/?>/i);
+    const out = [];
+    for (let i = 0; i < chunks.length; i++) {
+      const text = decodeEntities(
+        chunks[i].replace(/<br\s*\/?>/gi, ' ').replace(/<[^>]*>/g, '')
+      )
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (text) out.push(text);
+    }
+    return out;
+  }
+
+  function stripHtmlToText(html) {
+    return htmlToParagraphs(html).join(' ');
   }
 
   /* ── In-memory ZIP (.eenk) unpacker ─────────────────────────────────── */
@@ -191,11 +309,6 @@
     return out;
   }
 
-  /**
-   * Unpack a .eenk or .zip archive into [{ fullName, name, data }].
-   * Uses native DecompressionStream('deflate-raw') (zero dependencies), with
-   * automatic fallback to CrossPoint's preloaded window.JSZip if needed.
-   */
   async function unpackZip(buffer, options) {
     const opts = options || {};
     const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
@@ -203,7 +316,6 @@
       throw new Error('Invalid archive: file is too small to be a ZIP/.eenk package.');
     }
 
-    // Fallback to JSZip only if DecompressionStream is unavailable in the browser.
     const jszip = opts.JSZip || (typeof root !== 'undefined' ? root.JSZip : null);
     if (typeof DecompressionStream === 'undefined' && jszip && typeof jszip.loadAsync === 'function') {
       const zip = await jszip.loadAsync(bytes);
@@ -298,10 +410,6 @@
     return files;
   }
 
-  /**
-   * Build a validated install plan from loose extracted or dropped entries:
-   * [{ fullName?, name, data: Uint8Array }]
-   */
   function prepareLooseFiles(entries, fallbackStem) {
     if (!Array.isArray(entries) || entries.length === 0) {
       throw new Error('No story files provided.');
@@ -310,6 +418,7 @@
     const planned = [];
     const seenDest = new Set();
     let binFile = null;
+    let mediaFile = null;
 
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i];
@@ -328,9 +437,8 @@
         destFileName: plan.destFileName,
         data,
       };
-      if (plan.kind === 'bin') {
-        binFile = item;
-      }
+      if (plan.kind === 'bin') binFile = item;
+      if (plan.kind === 'media') mediaFile = item;
       planned.push(item);
     }
 
@@ -343,12 +451,12 @@
       throw new Error('Invalid eenk story binary (missing "eenk" v1 header).');
     }
 
-    // Put story.bin first, then story.media, then .epdfont sidecars.
     const order = { bin: 0, media: 1, epdfont: 2 };
     planned.sort((a, b) => (order[a.kind] ?? 9) - (order[b.kind] ?? 9));
 
     const folderName = folderNameFromTitle(meta.title, fallbackStem || binFile.sourceName);
     const totalBytes = planned.reduce((sum, f) => sum + f.data.length, 0);
+    const coverBitmap = mediaFile ? extractMediaCover(mediaFile.data) : null;
 
     return {
       title: meta.title,
@@ -359,18 +467,16 @@
       folderName,
       files: planned,
       totalBytes,
+      coverBitmap,
     };
   }
 
-  /**
-   * Unpack and validate a .eenk / .zip story archive.
-   */
   async function prepareStoryPackage(buffer, originalFileName, options) {
     const entries = await unpackZip(buffer, options);
     return prepareLooseFiles(entries, originalFileName);
   }
 
-  /* ── Catalog URL resolution ─────────────────────────────────────────── */
+  /* ── Catalog resolution & unified story list merging ────────────────── */
 
   function resolveCorsFriendlyUrl(urlStr) {
     try {
@@ -411,7 +517,8 @@
     const entry = raw || {};
     const title = (entry.title || slug || 'Untitled').trim();
     const author = (entry.author || '').trim();
-    const description = stripHtmlToText(entry.description || '');
+    const paragraphs = htmlToParagraphs(entry.description || '');
+    const description = paragraphs.join(' ');
     const website = entry.website || '';
     const thumbnailUrl = entry.thumbnail ? new URL(entry.thumbnail, base).href : '';
 
@@ -426,7 +533,6 @@
 
     if (rawFiles.length > 0) {
       const fileUrls = rawFiles.map((f) => new URL(f, base).href);
-      // Also record the upstream folder name (e.g. "love") so manually-copied folders match "Installed".
       const m = rawFiles[0].match(/([^/]+)\/[^/]+$/);
       if (m && m[1]) aliasFolders.add(sanitizeSlug(m[1]));
 
@@ -435,6 +541,7 @@
         title,
         author,
         description,
+        paragraphs,
         website,
         thumbnailUrl,
         installType: 'files',
@@ -454,6 +561,7 @@
         title,
         author,
         description,
+        paragraphs,
         website,
         thumbnailUrl,
         installType: 'eenk',
@@ -471,6 +579,7 @@
       title,
       author,
       description,
+      paragraphs,
       website,
       thumbnailUrl,
       installType: 'external',
@@ -481,6 +590,128 @@
       expectedFolderName,
       aliasFolders: Array.from(aliasFolders),
     };
+  }
+
+  /**
+   * Merge installed /stories/ items, online catalog entries, save files, and
+   * locally decoded metadata into a single unified list.
+   */
+  function mergeStoryEntries({ installed, catalog, saves, localMeta }) {
+    const instList = Array.isArray(installed) ? installed : [];
+    const catList = Array.isArray(catalog) ? catalog : [];
+    const saveList = Array.isArray(saves) ? saves : [];
+    const metaMap = localMeta || {};
+
+    const saveByLower = new Map();
+    for (let i = 0; i < saveList.length; i++) {
+      const s = saveList[i];
+      if (!s || !s.name || s.isDirectory) continue;
+      if (/^save-.+\.sav$/i.test(s.name)) {
+        saveByLower.set(s.name.toLowerCase(), { name: s.name, size: s.size || 0 });
+      }
+    }
+
+    const findSaveForNames = (candidates) => {
+      for (let i = 0; i < candidates.length; i++) {
+        const c = candidates[i];
+        if (!c) continue;
+        const fname = saveFileNameForStem(c).toLowerCase();
+        if (saveByLower.has(fname)) return saveByLower.get(fname);
+      }
+      return null;
+    };
+
+    const instBySlug = new Map();
+    for (let i = 0; i < instList.length; i++) {
+      const item = instList[i];
+      const slug = sanitizeSlug(item.name.replace(/\.bin$/i, ''));
+      if (slug && !instBySlug.has(slug)) {
+        instBySlug.set(slug, item);
+      }
+    }
+
+    const matchedInstNames = new Set();
+    const unified = [];
+
+    for (let i = 0; i < catList.length; i++) {
+      const c = catList[i];
+      let matchedInst = null;
+      for (let j = 0; j < c.aliasFolders.length; j++) {
+        const hit = instBySlug.get(c.aliasFolders[j]);
+        if (hit && !matchedInstNames.has(hit.name)) {
+          matchedInst = hit;
+          matchedInstNames.add(hit.name);
+          break;
+        }
+      }
+
+      const local = matchedInst ? metaMap[matchedInst.name] : null;
+      const saveCandidates = matchedInst ? [matchedInst.name].concat(c.aliasFolders) : c.aliasFolders;
+      const saveFile = findSaveForNames(saveCandidates);
+
+      unified.push({
+        id: 'cat:' + c.slug,
+        catalogOrder: i,
+        title: c.title,
+        author: c.author,
+        paragraphs: c.paragraphs || [],
+        website: c.website || '',
+        thumbnailUrl: c.thumbnailUrl || '',
+        coverBitmap: (local && local.coverBitmap) || null,
+        inCatalog: true,
+        catalogEntry: c,
+        isInstalled: !!matchedInst,
+        installedItem: matchedInst
+          ? {
+              name: matchedInst.name,
+              path: STORIES_DIR + '/' + matchedInst.name,
+              isDirectory: !!matchedInst.isDirectory,
+              size: matchedInst.size || 0,
+            }
+          : null,
+        saveFile,
+      });
+    }
+
+    for (let i = 0; i < instList.length; i++) {
+      const item = instList[i];
+      if (matchedInstNames.has(item.name)) continue;
+      const local = metaMap[item.name] || null;
+      const saveFile = findSaveForNames([item.name]);
+
+      unified.push({
+        id: 'local:' + item.name,
+        catalogOrder: 10000 + i,
+        title: (local && local.title) || item.name,
+        author: (local && local.author) || '',
+        paragraphs: [],
+        website: '',
+        thumbnailUrl: '',
+        coverBitmap: (local && local.coverBitmap) || null,
+        inCatalog: false,
+        catalogEntry: null,
+        isInstalled: true,
+        installedItem: {
+          name: item.name,
+          path: STORIES_DIR + '/' + item.name,
+          isDirectory: !!item.isDirectory,
+          size: item.size || 0,
+        },
+        saveFile,
+      });
+    }
+
+    return unified;
+  }
+
+  function filterStories(unified, filter) {
+    if (filter === 'catalog') {
+      return unified
+        .filter((s) => s.inCatalog)
+        .sort((a, b) => a.catalogOrder - b.catalogOrder);
+    }
+    const subset = filter === 'installed' ? unified.filter((s) => s.isInstalled) : unified.slice();
+    return subset.sort((a, b) => a.title.localeCompare(b.title, undefined, { sensitivity: 'base' }));
   }
 
   /* ── CrossPoint WebUI SD card transport helpers ─────────────────────── */
@@ -502,10 +733,6 @@
     return Array.isArray(data) ? data : [];
   }
 
-  /**
-   * Ensure each directory segment of `fullPath` (e.g. "/stories/psyphon") exists
-   * using CrossPoint's POST /mkdir (`name` + `path` form-urlencoded).
-   */
   async function ensureDir(fullPath, fetchFn) {
     const fn = getFetch(fetchFn);
     const segments = String(fullPath || '')
@@ -522,26 +749,28 @@
       });
       if (!res.ok) {
         const text = (await res.text().catch(() => '')) || '';
-        // CrossPoint returns HTTP 400 "Folder already exists" when already present.
         if (!(res.status === 400 && /already exists/i.test(text))) {
-          throw new Error('Could not create ' + (parent === '/' ? '' : parent) + '/' + name + ': ' + (text || 'HTTP ' + res.status));
+          throw new Error(
+            'Could not create ' +
+              (parent === '/' ? '' : parent) +
+              '/' +
+              name +
+              ': ' +
+              (text || 'HTTP ' + res.status)
+          );
         }
       }
       parent = (parent === '/' ? '' : parent) + '/' + name;
     }
   }
 
-  /**
-   * Upload a single file to `destDir` using CrossPoint's POST /upload?path=...&overwrite=1.
-   */
   async function uploadFile(destDir, fileName, bytes, fetchFn) {
     const fn = getFetch(fetchFn);
     const payload = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
     const form = new FormData();
     form.append('file', new Blob([payload], { type: 'application/octet-stream' }), fileName);
 
-    const url =
-      '/upload?path=' + encodeURIComponent(destDir) + '&overwrite=1';
+    const url = '/upload?path=' + encodeURIComponent(destDir) + '&overwrite=1';
     const res = await fn(url, { method: 'POST', body: form });
     if (!res.ok) {
       const text = (await res.text().catch(() => '')) || '';
@@ -549,11 +778,6 @@
     }
   }
 
-  /**
-   * Delete a file or non-empty directory on CrossPoint SD.
-   * CrossPoint's POST /delete refuses non-empty folders, so directories are
-   * emptied depth-first before calling rmdir.
-   */
   async function deletePathRecursive(fullPath, isDirectory, fetchFn) {
     const fn = getFetch(fetchFn);
     if (isDirectory) {
@@ -595,11 +819,6 @@
     }
   }
 
-  /**
-   * Download remote bytes in the browser; if CORS/network blocks the browser,
-   * transparently fall back to CrossPoint's device-side api.fetchToSd() staging
-   * inside the plugin's own directory, then read it back via api.pluginFile().
-   */
   async function downloadRemoteBytes(url, options) {
     const opts = options || {};
     const fn = getFetch(opts.fetchFn);
@@ -618,7 +837,6 @@
       browserErr = err;
     }
 
-    // Device-side fallback bypasses CORS when the remote server omits ACAO headers.
     if (api && typeof api.fetchToSd === 'function' && api.dir && typeof api.pluginFile === 'function') {
       const tmpPath = api.dir.replace(/\/+$/, '') + '/' + TEMP_DL_FILENAME;
       onStatus('Fetching via reader (bypassing CORS)…');
@@ -630,7 +848,6 @@
         }
         return new Uint8Array(await localRes.arrayBuffer());
       } finally {
-        // Best-effort cleanup of temp download inside plugin directory.
         try {
           const delBody = new URLSearchParams({ path: tmpPath });
           const delRes = await fn('/delete', {
@@ -652,9 +869,6 @@
     throw new Error('Could not download ' + url + ': ' + (browserErr ? browserErr.message : 'network error'));
   }
 
-  /**
-   * Fetch and parse the official eenk story catalog (with api.relay fallback).
-   */
   async function fetchCatalog(options) {
     const opts = options || {};
     const fn = getFetch(opts.fetchFn);
@@ -692,9 +906,66 @@
   }
 
   /**
-   * Install a prepared story package ({ title, folderName, files, totalBytes })
-   * to /stories/<folderName>/ on the CrossPoint SD card.
+   * Lazily probe an installed story on SD for its real StoryMetadata (title/author)
+   * and 1-bit ENKM @thumbnail from its .media sidecar.
    */
+  async function probeInstalledStoryOnSd(installedItem, options) {
+    const opts = options || {};
+    const fn = getFetch(opts.fetchFn);
+    const needMeta = opts.needMeta !== false;
+    const needMedia = opts.needMedia !== false;
+    const out = { probed: true, title: '', author: '', fontName: '', coverBitmap: null };
+
+    let binPath = null;
+    let binSize = 0;
+    let mediaPath = null;
+    let mediaSize = 0;
+
+    if (installedItem.isDirectory) {
+      const children = await listDir(installedItem.path, fn);
+      for (let i = 0; i < children.length; i++) {
+        const c = children[i];
+        if (!c || c.isDirectory || !c.name) continue;
+        const low = c.name.toLowerCase();
+        if (low.endsWith('.bin') && !binPath) {
+          binPath = installedItem.path + '/' + c.name;
+          binSize = c.size || 0;
+        } else if (low.endsWith('.media') && !mediaPath) {
+          mediaPath = installedItem.path + '/' + c.name;
+          mediaSize = c.size || 0;
+        }
+      }
+    } else if (/\.bin$/i.test(installedItem.name)) {
+      binPath = installedItem.path;
+      binSize = installedItem.size || 0;
+    }
+
+    if (needMeta && binPath && binSize <= MAX_PROBE_BIN_BYTES) {
+      try {
+        const res = await fn('/download?path=' + encodeURIComponent(binPath));
+        if (res.ok) {
+          const meta = parseStoryMetadata(new Uint8Array(await res.arrayBuffer()));
+          if (meta) {
+            out.title = meta.title;
+            out.author = meta.author;
+            out.fontName = meta.fontName;
+          }
+        }
+      } catch (_) {}
+    }
+
+    if (needMedia && mediaPath && mediaSize <= MAX_PROBE_MEDIA_BYTES) {
+      try {
+        const res = await fn('/download?path=' + encodeURIComponent(mediaPath));
+        if (res.ok) {
+          out.coverBitmap = extractMediaCover(new Uint8Array(await res.arrayBuffer()));
+        }
+      } catch (_) {}
+    }
+
+    return out;
+  }
+
   async function installPreparedStory(pkg, options) {
     const opts = options || {};
     const fn = getFetch(opts.fetchFn);
@@ -737,12 +1008,10 @@
       destDir,
       fileCount: totalFiles,
       totalBytes: pkg.totalBytes,
+      coverBitmap: pkg.coverBitmap || null,
     };
   }
 
-  /**
-   * Download, unpack/validate, and install one catalog story entry.
-   */
   async function installCatalogEntry(entry, options) {
     const opts = options || {};
     const fn = getFetch(opts.fetchFn);
@@ -802,7 +1071,7 @@
     throw new Error('"' + entry.title + '" must be converted locally with eenky first.');
   }
 
-  /* ── Browser UI ─────────────────────────────────────────────────────── */
+  /* ── Browser UI (CrossPoint dark & light theme native) ──────────────── */
 
   function injectStyles() {
     if (typeof document === 'undefined') return;
@@ -810,40 +1079,81 @@
     const style = document.createElement('style');
     style.id = 'eenk-plugin-styles';
     style.textContent = [
-      '.eenk-header { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; flex-wrap:wrap; margin-bottom:14px; }',
-      '.eenk-header h2 { margin:0 0 4px 0; }',
-      '.eenk-subtitle { margin:0; font-size:0.9em; color:var(--label-color, #666); }',
-      '.eenk-drop { border:2px dashed var(--border-color, #ccc); border-radius:8px; padding:18px 14px; text-align:center; cursor:pointer; transition:border-color .15s, background-color .15s; margin-bottom:14px; }',
-      '.eenk-drop:hover, .eenk-drop.dragover { border-color:var(--accent-color, #2c5282); background:var(--accent-color-10, rgba(44,82,130,0.08)); }',
-      '.eenk-drop-title { font-weight:600; color:var(--title-color, inherit); margin:0 0 4px 0; }',
-      '.eenk-drop-hint { font-size:0.85em; color:var(--label-color, #666); margin:0; }',
-      '.eenk-banner { border-radius:6px; padding:10px 12px; margin-bottom:14px; font-size:0.9em; display:none; }',
+      '.eenk-head { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; }',
+      '.eenk-head-left { min-width:0; flex:1 1 auto; }',
+      '.eenk-head-left h2 { margin:0; font-size:1.15em; }',
+      '.eenk-sub { margin:2px 0 0 0; font-size:0.82em; color:var(--muted-color, var(--label-color, #666)); }',
+      '.eenk-head-actions { display:flex; align-items:center; gap:6px; flex-shrink:0; }',
+      '.eenk-body { margin-top:12px; }',
+      '.eenk-body.collapsed { display:none; }',
+
+      /* Buttons matching CrossPoint web.css light & dark tokens */
+      '.eenk-btn { padding:5px 10px; border-radius:6px; border:1px solid var(--control-border, var(--border-color, #bbb)); background:transparent; color:var(--font-color, inherit); font-size:0.82em; font-weight:500; cursor:pointer; text-decoration:none; display:inline-flex; align-items:center; gap:4px; line-height:1.3; white-space:nowrap; }',
+      '.eenk-btn:hover:not(:disabled) { background:var(--bg, rgba(128,128,128,0.08)); border-color:var(--accent-color, #3d6652); }',
+      '.eenk-btn:disabled { opacity:0.45; cursor:not-allowed; }',
+      '.eenk-btn-primary { background:var(--button-bg, #4a7a62); border-color:var(--button-bg, #4a7a62); color:var(--button-text, #fff); font-weight:600; }',
+      '.eenk-btn-primary:hover:not(:disabled) { background:var(--button-hover, var(--accent-hover-color, #3d6652)); border-color:var(--button-hover, var(--accent-hover-color, #3d6652)); }',
+      '.eenk-btn-soft { background:var(--accent-color-10, rgba(61,102,82,0.12)); border-color:var(--accent-color, #3d6652); color:var(--accent-color, #3d6652); }',
+      '.eenk-btn-soft:hover:not(:disabled) { filter:brightness(1.08); }',
+      '.eenk-btn-danger { background:var(--danger-bg, rgba(180,35,24,0.1)); border-color:var(--danger-border, #b42318); color:var(--danger-color, #b42318); }',
+      '.eenk-btn-danger:hover:not(:disabled) { filter:brightness(1.1); }',
+
+      /* Compact single-line upload drop bar */
+      '.eenk-drop { display:flex; align-items:center; justify-content:center; gap:8px; border:1.5px dashed var(--control-border, var(--border-color, #bbb)); border-radius:8px; padding:10px 12px; text-align:center; cursor:pointer; transition:border-color .15s, background-color .15s; margin-bottom:10px; font-size:0.86em; color:var(--label-color, inherit); }',
+      '.eenk-drop:hover, .eenk-drop.dragover { border-color:var(--accent-color, #3d6652); background:var(--accent-color-10, rgba(61,102,82,0.1)); color:var(--title-color, inherit); }',
+      '.eenk-drop strong { color:var(--title-color, inherit); }',
+
+      /* Status banner */
+      '.eenk-banner { border-radius:6px; padding:8px 10px; margin-bottom:10px; font-size:0.84em; display:none; }',
       '.eenk-banner.show { display:block; }',
-      '.eenk-banner.info { border:1px solid var(--border-color, #ccc); background:var(--bg, rgba(0,0,0,0.03)); color:var(--font-color, inherit); }',
-      '.eenk-banner.ok { border:1px solid var(--success-color, #2f855a); background:var(--bg, rgba(47,133,90,0.08)); color:var(--success-color, #2f855a); }',
-      '.eenk-banner.err { border:1px solid var(--danger-border, #c53030); background:var(--danger-bg, rgba(197,48,48,0.08)); color:var(--danger-color, #c53030); }',
-      '.eenk-bar-track { height:6px; border-radius:3px; background:var(--border-color, #ddd); overflow:hidden; margin-top:8px; }',
-      '.eenk-bar-fill { height:100%; width:0%; background:var(--accent-color, #2c5282); transition:width .15s ease; }',
-      '.eenk-section { margin-top:18px; padding-top:14px; border-top:1px solid var(--border-color, #e2e8f0); }',
-      '.eenk-section-head { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px; }',
-      '.eenk-section-head h3 { margin:0; font-size:1em; color:var(--title-color, inherit); }',
-      '.eenk-list { display:flex; flex-direction:column; gap:8px; }',
-      '.eenk-row { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:10px 12px; border:1px solid var(--border-color, #e2e8f0); border-radius:6px; flex-wrap:wrap; }',
-      '.eenk-row-main { flex:1 1 220px; min-width:0; }',
-      '.eenk-row-title { font-weight:600; color:var(--title-color, inherit); word-break:break-word; }',
-      '.eenk-row-title a { color:var(--accent-color, #2c5282); text-decoration:none; }',
-      '.eenk-row-title a:hover { text-decoration:underline; }',
-      '.eenk-row-meta { font-size:0.85em; color:var(--label-color, #666); margin-top:2px; }',
-      '.eenk-row-desc { font-size:0.85em; color:var(--font-color, inherit); opacity:0.85; margin-top:4px; line-height:1.35; }',
-      '.eenk-row-actions { display:flex; align-items:center; gap:6px; flex-shrink:0; }',
-      '.eenk-badge { display:inline-block; font-size:0.75em; font-weight:600; padding:1px 7px; border-radius:999px; margin-left:6px; vertical-align:middle; border:1px solid var(--success-color, #2f855a); color:var(--success-color, #2f855a); }',
-      '.eenk-btn { padding:5px 11px; border-radius:5px; border:1px solid var(--border-color, #cbd5e0); background:var(--button-bg, transparent); color:var(--button-text, inherit); font-size:0.85em; cursor:pointer; text-decoration:none; display:inline-block; line-height:1.3; }',
-      '.eenk-btn:hover:not(:disabled) { border-color:var(--accent-color, #2c5282); }',
-      '.eenk-btn:disabled { opacity:0.5; cursor:not-allowed; }',
-      '.eenk-btn-primary { background:var(--accent-color, #2c5282); border-color:var(--accent-color, #2c5282); color:#fff; }',
-      '.eenk-btn-primary:hover:not(:disabled) { background:var(--accent-hover-color, #1a365d); }',
-      '.eenk-btn-danger { color:var(--danger-color, #c53030); border-color:var(--danger-border, #c53030); }',
-      '.eenk-empty { font-size:0.9em; color:var(--label-color, #666); padding:6px 0; }',
+      '.eenk-banner-top { display:flex; justify-content:space-between; align-items:flex-start; gap:8px; }',
+      '.eenk-banner-close { background:none; border:none; color:inherit; opacity:0.7; cursor:pointer; padding:0 4px; font-size:1.1em; line-height:1; }',
+      '.eenk-banner-close:hover { opacity:1; }',
+      '.eenk-banner.info { border:1px solid var(--border-color, #504b45); background:var(--bg, rgba(0,0,0,0.04)); color:var(--font-color, inherit); }',
+      '.eenk-banner.ok { border:1px solid var(--accent-color, #3d6652); background:var(--accent-color-10, rgba(61,102,82,0.1)); color:var(--accent-color, #3d6652); }',
+      '.eenk-banner.err { border:1px solid var(--danger-border, #b42318); background:var(--danger-bg, rgba(180,35,24,0.1)); color:var(--danger-color, #b42318); }',
+      '.eenk-bar-track { height:5px; border-radius:3px; background:var(--border-color, #555); overflow:hidden; margin-top:7px; }',
+      '.eenk-bar-fill { height:100%; width:0%; background:var(--accent-color, #3d6652); transition:width .15s ease; }',
+
+      /* Filter tabs toolbar */
+      '.eenk-toolbar { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:10px; }',
+      '.eenk-tabs { display:inline-flex; background:var(--bg, rgba(0,0,0,0.06)); border:1px solid var(--border-color, #504b45); border-radius:7px; padding:2px; gap:2px; }',
+      '.eenk-tab { border:none; background:transparent; color:var(--muted-color, var(--label-color, #777)); padding:4px 10px; border-radius:5px; font-size:0.8em; font-weight:500; cursor:pointer; }',
+      '.eenk-tab:hover { color:var(--title-color, inherit); }',
+      '.eenk-tab.active { background:var(--accent-color-10, rgba(61,102,82,0.16)); color:var(--accent-color, #3d6652); font-weight:600; }',
+
+      /* Bounded scrollable story list */
+      '.eenk-list-wrap { max-height:460px; overflow-y:auto; border:1px solid var(--border-color, #504b45); border-radius:8px; background:var(--bg, transparent); }',
+      '.eenk-item { border-bottom:1px solid var(--border-color, #504b45); }',
+      '.eenk-item:last-child { border-bottom:none; }',
+      '.eenk-item-head { display:flex; align-items:center; gap:10px; padding:8px 10px; cursor:pointer; transition:background-color .12s; }',
+      '.eenk-item-head:hover { background:var(--card-bg, rgba(128,128,128,0.06)); }',
+      '.eenk-thumb { width:42px; height:42px; border-radius:6px; flex-shrink:0; overflow:hidden; border:1px solid var(--border-color, #504b45); background:var(--card-bg, #fff); display:flex; align-items:center; justify-content:center; color:var(--muted-color, #888); font-weight:700; font-size:0.95em; }',
+      '.eenk-thumb img, .eenk-thumb canvas { width:100%; height:100%; object-fit:cover; display:block; background:#fff; }',
+      '.eenk-thumb canvas { image-rendering:pixelated; }',
+      '.eenk-main { flex:1 1 0; min-width:0; }',
+      '.eenk-title { font-weight:600; font-size:0.9em; color:var(--title-color, inherit); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }',
+      '.eenk-item.expanded .eenk-title { white-space:normal; word-break:break-word; }',
+      '.eenk-meta { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-top:2px; font-size:0.78em; color:var(--muted-color, var(--label-color, #888)); }',
+      '.eenk-meta-text { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:100%; }',
+      '.eenk-pill { display:inline-block; font-size:0.72em; font-weight:600; padding:1px 6px; border-radius:999px; line-height:1.35; }',
+      '.eenk-pill-inst { background:var(--accent-color-10, rgba(61,102,82,0.14)); color:var(--accent-color, #3d6652); }',
+      '.eenk-pill-save { background:transparent; border:1px solid var(--info-color, #487690); color:var(--info-color, #487690); }',
+      '.eenk-right { display:flex; align-items:center; gap:6px; flex-shrink:0; }',
+      '.eenk-chev { font-size:0.8em; color:var(--muted-color, #888); transition:transform .15s; user-select:none; padding:2px 4px; }',
+      '.eenk-item.expanded .eenk-chev { transform:rotate(180deg); }',
+
+      /* Expanded drawer */
+      '.eenk-drawer { padding:0 10px 10px 62px; font-size:0.84em; color:var(--label-color, inherit); }',
+      '@media (max-width: 480px) { .eenk-drawer { padding-left:10px; } }',
+      '.eenk-desc p { margin:0 0 7px 0; line-height:1.45; color:var(--font-color, inherit); }',
+      '.eenk-desc p:last-child { margin-bottom:0; }',
+      '.eenk-details-meta { display:flex; flex-wrap:wrap; gap:6px 14px; margin-top:8px; font-size:0.85em; color:var(--muted-color, #888); }',
+      '.eenk-details-meta a { color:var(--accent-color, #3d6652); text-decoration:none; }',
+      '.eenk-details-meta a:hover { text-decoration:underline; }',
+      '.eenk-actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:10px; }',
+      '.eenk-empty { padding:16px 12px; text-align:center; font-size:0.86em; color:var(--muted-color, var(--label-color, #777)); }',
+      '.eenk-note { font-size:0.8em; color:var(--muted-color, #888); margin-top:6px; }',
     ].join('\n');
     document.head.appendChild(style);
   }
@@ -875,13 +1185,21 @@
     injectStyles();
 
     const state = {
+      collapsed: false,
       busy: false,
+      filter: 'installed', // installed | catalog | all
+      userPickedFilter: false,
       installed: [],
+      saves: [],
       installedLoaded: false,
-      confirmDeletePath: null,
       catalog: [],
       catalogState: 'idle', // idle | loading | ready | error
       catalogError: '',
+      localMeta: {}, // folderName -> { probed, title, author, fontName, coverBitmap }
+      probingNames: new Set(),
+      brokenImgUrls: new Set(),
+      expandedIds: new Set(),
+      confirmDeletePath: null,
       installingSlug: null,
     };
 
@@ -892,30 +1210,51 @@
       style: 'display:none',
     });
 
-    const bannerText = el('div', {});
+    const summaryEl = el('p', { className: 'eenk-sub', text: 'Checking /stories/…' });
+    const bannerMsgEl = el('span', {});
+    const bannerCloseBtn = el('button', {
+      type: 'button',
+      className: 'eenk-btn-close eenk-banner-close',
+      'aria-label': 'Dismiss',
+      text: '×',
+      onClick: () => clearBanner(),
+    });
     const barFill = el('div', { className: 'eenk-bar-fill' });
     const barTrack = el('div', { className: 'eenk-bar-track', style: 'display:none' }, [barFill]);
-    const banner = el('div', { className: 'eenk-banner' }, [bannerText, barTrack]);
+    const banner = el('div', { className: 'eenk-banner' }, [
+      el('div', { className: 'eenk-banner-top' }, [bannerMsgEl, bannerCloseBtn]),
+      barTrack,
+    ]);
 
-    const installedCountEl = el('span', { className: 'eenk-subtitle' });
-    const installedListEl = el('div', { className: 'eenk-list' });
-    const catalogListEl = el('div', { className: 'eenk-list' });
-    const catalogBtn = el('button', {
+    const tabsEl = el('div', { className: 'eenk-tabs', role: 'tablist' });
+    const listWrapEl = el('div', { className: 'eenk-list-wrap' });
+    const catalogNoteEl = el('div', { className: 'eenk-note', style: 'display:none' });
+
+    const collapseBtn = el('button', {
       type: 'button',
       className: 'eenk-btn',
-      text: 'Reload catalog',
-      onClick: () => loadCatalog(true),
+      text: 'Hide',
+      onClick: () => {
+        state.collapsed = !state.collapsed;
+        bodyEl.classList.toggle('collapsed', state.collapsed);
+        collapseBtn.textContent = state.collapsed ? 'Show' : 'Hide';
+      },
     });
+
     const refreshBtn = el('button', {
       type: 'button',
       className: 'eenk-btn',
       text: 'Refresh',
-      onClick: () => refreshInstalled(),
+      onClick: () => {
+        refreshInstalled();
+        loadCatalog(true);
+      },
     });
 
     function showBanner(kind, message, pct) {
       banner.className = 'eenk-banner show ' + kind;
-      bannerText.textContent = message;
+      bannerMsgEl.textContent = message;
+      bannerCloseBtn.style.display = kind === 'info' ? 'none' : '';
       if (typeof pct === 'number') {
         barTrack.style.display = '';
         barFill.style.width = Math.max(0, Math.min(100, pct)) + '%';
@@ -926,205 +1265,391 @@
 
     function clearBanner() {
       banner.className = 'eenk-banner';
-      bannerText.textContent = '';
+      bannerMsgEl.textContent = '';
       barTrack.style.display = 'none';
     }
 
-    function isStoryInstalled(entry) {
-      const installedNames = new Set(
-        state.installed.map((item) => sanitizeSlug(item.name.replace(/\.bin$/i, '')))
-      );
-      for (let i = 0; i < entry.aliasFolders.length; i++) {
-        if (installedNames.has(entry.aliasFolders[i])) return true;
+    function buildThumbNode(story) {
+      const box = el('div', { className: 'eenk-thumb' });
+
+      if (story.coverBitmap) {
+        const canvas = document.createElement('canvas');
+        render1BitCoverToCanvas(canvas, story.coverBitmap);
+        box.appendChild(canvas);
+        return box;
       }
-      return false;
+
+      if (story.thumbnailUrl && !state.brokenImgUrls.has(story.thumbnailUrl)) {
+        const img = el('img', {
+          src: story.thumbnailUrl,
+          alt: '',
+          loading: 'lazy',
+        });
+        img.addEventListener('error', () => {
+          state.brokenImgUrls.add(story.thumbnailUrl);
+          img.remove();
+          box.textContent = (story.title || '?').charAt(0).toUpperCase();
+        });
+        box.appendChild(img);
+        return box;
+      }
+
+      box.textContent = (story.title || '?').charAt(0).toUpperCase();
+      return box;
     }
 
-    function renderInstalled() {
-      installedListEl.replaceChildren();
-      const count = state.installed.length;
-      installedCountEl.textContent = state.installedLoaded
-        ? count + (count === 1 ? ' item in /stories/' : ' items in /stories/')
-        : 'Checking /stories/…';
+    async function maybeProbeStory(story) {
+      if (!story.isInstalled || !story.installedItem || state.busy) return;
+      const folderName = story.installedItem.name;
+      const existing = state.localMeta[folderName];
+      if (existing && existing.probed) return;
+      if (state.probingNames.has(folderName)) return;
 
-      if (!state.installedLoaded) return;
-      if (count === 0) {
-        installedListEl.appendChild(
-          el('div', {
-            className: 'eenk-empty',
-            text: 'No stories installed yet. Drop a .eenk file above or pick one from the catalog below.',
-          })
-        );
+      const needMeta = !story.inCatalog && !(existing && existing.title);
+      const hasWorkingCatalogImg =
+        !!story.thumbnailUrl && !state.brokenImgUrls.has(story.thumbnailUrl);
+      const needMedia = !hasWorkingCatalogImg && !(existing && existing.coverBitmap);
+      if (!needMeta && !needMedia) return;
+
+      state.probingNames.add(folderName);
+      renderList();
+      try {
+        const probed = await probeInstalledStoryOnSd(story.installedItem, {
+          needMeta,
+          needMedia,
+        });
+        state.localMeta[folderName] = Object.assign({}, existing || {}, {
+          probed: true,
+          title: probed.title || (existing && existing.title) || '',
+          author: probed.author || (existing && existing.author) || '',
+          fontName: probed.fontName || (existing && existing.fontName) || '',
+          coverBitmap: probed.coverBitmap || (existing && existing.coverBitmap) || null,
+        });
+      } catch (_) {
+        state.localMeta[folderName] = Object.assign({}, existing || {}, { probed: true });
+      } finally {
+        state.probingNames.delete(folderName);
+        renderAll();
+      }
+    }
+
+    function renderList() {
+      const merged = mergeStoryEntries({
+        installed: state.installed,
+        catalog: state.catalog,
+        saves: state.saves,
+        localMeta: state.localMeta,
+      });
+
+      const installedCount = merged.filter((s) => s.isInstalled).length;
+      const catalogCount = merged.filter((s) => s.inCatalog).length;
+      const saveCount = merged.filter((s) => s.saveFile).length;
+
+      if (state.installedLoaded) {
+        const parts = [installedCount + ' installed'];
+        if (saveCount > 0) parts.push(saveCount + (saveCount === 1 ? ' save' : ' saves'));
+        if (state.catalogState === 'ready') parts.push(catalogCount + ' in catalog');
+        summaryEl.textContent = parts.join(' · ');
+      } else {
+        summaryEl.textContent = 'Checking /stories/…';
+      }
+
+      // Filter tabs
+      tabsEl.replaceChildren();
+      const tabDefs = [
+        { key: 'installed', label: 'Installed (' + installedCount + ')' },
+        {
+          key: 'catalog',
+          label:
+            state.catalogState === 'loading'
+              ? 'Catalog (…)'
+              : 'Catalog (' + catalogCount + ')',
+        },
+        { key: 'all', label: 'All (' + merged.length + ')' },
+      ];
+      for (let i = 0; i < tabDefs.length; i++) {
+        const t = tabDefs[i];
+        const btn = el('button', {
+          type: 'button',
+          role: 'tab',
+          'aria-selected': state.filter === t.key ? 'true' : 'false',
+          className: 'eenk-tab' + (state.filter === t.key ? ' active' : ''),
+          text: t.label,
+          onClick: () => {
+            state.filter = t.key;
+            state.userPickedFilter = true;
+            renderAll();
+          },
+        });
+        tabsEl.appendChild(btn);
+      }
+
+      // Catalog status note (only when relevant)
+      if (state.catalogState === 'error' && (state.filter === 'catalog' || state.filter === 'all')) {
+        catalogNoteEl.style.display = '';
+        catalogNoteEl.textContent =
+          'Catalog offline (' + state.catalogError + '). Drop local .eenk files above or tap Refresh when online.';
+      } else {
+        catalogNoteEl.style.display = 'none';
+      }
+
+      const visible = filterStories(merged, state.filter);
+      listWrapEl.replaceChildren();
+
+      if (!state.installedLoaded && state.filter === 'installed') {
+        listWrapEl.appendChild(el('div', { className: 'eenk-empty', text: 'Loading stories…' }));
         return;
       }
 
-      for (let i = 0; i < state.installed.length; i++) {
-        const item = state.installed[i];
-        const fullPath = STORIES_DIR + '/' + item.name;
-        const isConfirming = state.confirmDeletePath === fullPath;
+      if (state.filter === 'catalog' && state.catalogState === 'loading') {
+        listWrapEl.appendChild(el('div', { className: 'eenk-empty', text: 'Loading official eenk catalog…' }));
+        return;
+      }
 
-        const titleNode = item.isDirectory
-          ? el('a', {
-              href: '/files?path=' + encodeURIComponent(fullPath),
-              text: item.name,
-            })
-          : el('span', { text: item.name });
+      if (visible.length === 0) {
+        const emptyText =
+          state.filter === 'installed'
+            ? 'No stories installed yet. Switch to Catalog or drop a .eenk file above.'
+            : state.filter === 'catalog'
+            ? 'Catalog unavailable right now. Drop local .eenk files above.'
+            : 'No stories found.';
+        listWrapEl.appendChild(el('div', { className: 'eenk-empty', text: emptyText }));
+        return;
+      }
 
-        const metaText = item.isDirectory
-          ? fullPath + '/'
-          : fullPath + (item.size ? ' · ' + formatSize(item.size) : '');
+      for (let i = 0; i < visible.length; i++) {
+        const story = visible[i];
+        const isExpanded = state.expandedIds.has(story.id);
+        const cat = story.catalogEntry;
+        const inst = story.installedItem;
+        const isProbing = inst && state.probingNames.has(inst.name);
 
-        const actions = [];
-        if (isConfirming) {
-          const confirmBtn = el('button', {
-            type: 'button',
-            className: 'eenk-btn eenk-btn-danger',
-            text: 'Confirm delete',
-            onClick: () => handleDelete(fullPath, !!item.isDirectory, item.name),
-          });
-          confirmBtn.disabled = state.busy;
-          const cancelBtn = el('button', {
-            type: 'button',
-            className: 'eenk-btn',
-            text: 'Cancel',
-            onClick: () => {
-              state.confirmDeletePath = null;
-              renderInstalled();
-            },
-          });
-          cancelBtn.disabled = state.busy;
-          actions.push(confirmBtn, cancelBtn);
-        } else {
-          const rmBtn = el('button', {
-            type: 'button',
-            className: 'eenk-btn eenk-btn-danger',
-            text: 'Remove',
-            onClick: () => {
-              state.confirmDeletePath = fullPath;
-              renderInstalled();
-            },
-          });
-          rmBtn.disabled = state.busy;
-          actions.push(rmBtn);
+        const metaBits = [];
+        if (story.author) {
+          metaBits.push(el('span', { className: 'eenk-meta-text', text: story.author }));
+        } else if (inst) {
+          metaBits.push(el('span', { className: 'eenk-meta-text', text: inst.path + (inst.isDirectory ? '/' : '') }));
+        }
+        if (story.isInstalled && state.filter !== 'installed') {
+          metaBits.push(el('span', { className: 'eenk-pill eenk-pill-inst', text: 'Installed' }));
+        }
+        if (story.saveFile) {
+          metaBits.push(el('span', { className: 'eenk-pill eenk-pill-save', text: 'Save' }));
         }
 
-        installedListEl.appendChild(
-          el('div', { className: 'eenk-row' }, [
-            el('div', { className: 'eenk-row-main' }, [
-              el('div', { className: 'eenk-row-title' }, [titleNode]),
-              el('div', { className: 'eenk-row-meta', text: metaText }),
-            ]),
-            el('div', { className: 'eenk-row-actions' }, actions),
-          ])
-        );
-      }
-    }
-
-    function renderCatalog() {
-      catalogListEl.replaceChildren();
-      catalogBtn.disabled = state.busy || state.catalogState === 'loading';
-
-      if (state.catalogState === 'loading') {
-        catalogListEl.appendChild(
-          el('div', { className: 'eenk-empty', text: 'Loading official eenk catalog…' })
-        );
-        return;
-      }
-
-      if (state.catalogState === 'error') {
-        catalogListEl.appendChild(
-          el('div', {
-            className: 'eenk-empty',
-            text:
-              'Catalog unavailable (' +
-              state.catalogError +
-              '). You can still drop local .eenk files above.',
-          })
-        );
-        return;
-      }
-
-      if (state.catalog.length === 0) {
-        catalogListEl.appendChild(
-          el('div', { className: 'eenk-empty', text: 'No catalog stories found.' })
-        );
-        return;
-      }
-
-      for (let i = 0; i < state.catalog.length; i++) {
-        const entry = state.catalog[i];
-        const installed = isStoryInstalled(entry);
-
-        const titleEl = el('div', { className: 'eenk-row-title' }, [
-          entry.website
-            ? el('a', {
-                href: entry.website,
+        const rightControls = [];
+        if (!story.isInstalled && cat) {
+          if (cat.installType === 'files' || cat.installType === 'eenk') {
+            const isInstalling = state.installingSlug === cat.slug;
+            const installBtn = el('button', {
+              type: 'button',
+              className: 'eenk-btn eenk-btn-primary',
+              text: isInstalling ? 'Installing…' : 'Install',
+              onClick: (e) => {
+                e.stopPropagation();
+                handleCatalogInstall(cat);
+              },
+            });
+            installBtn.disabled = state.busy;
+            rightControls.push(installBtn);
+          } else if (cat.actionUrl) {
+            rightControls.push(
+              el('a', {
+                className: 'eenk-btn',
+                href: cat.actionUrl,
                 target: '_blank',
                 rel: 'noopener noreferrer',
-                text: entry.title,
+                text: 'eenky ↗',
+                onClick: (e) => e.stopPropagation(),
               })
-            : el('span', { text: entry.title }),
-          installed ? el('span', { className: 'eenk-badge', text: 'Installed' }) : null,
-        ]);
-
-        const metaParts = [];
-        if (entry.author) metaParts.push('by ' + entry.author);
-        if (entry.installType === 'eenk') metaParts.push('.eenk package');
-        else if (entry.installType === 'files') {
-          metaParts.push(entry.fileUrls.length + ' files');
-        } else {
-          metaParts.push('convert locally, then drop .eenk above');
+            );
+          }
         }
+        rightControls.push(el('span', { className: 'eenk-chev', 'aria-hidden': 'true', text: '▾' }));
 
-        const actions = [];
-        if (entry.installType === 'files' || entry.installType === 'eenk') {
-          const isThisInstalling = state.installingSlug === entry.slug;
-          const btn = el('button', {
-            type: 'button',
-            className: installed ? 'eenk-btn' : 'eenk-btn eenk-btn-primary',
-            text: isThisInstalling
-              ? 'Installing…'
-              : installed
-              ? 'Reinstall'
-              : 'Install',
-            onClick: () => handleCatalogInstall(entry),
-          });
-          btn.disabled = state.busy;
-          actions.push(btn);
-        } else if (entry.actionUrl) {
-          actions.push(
-            el('a', {
-              className: 'eenk-btn',
-              href: entry.actionUrl,
-              target: '_blank',
-              rel: 'noopener noreferrer',
-              text: entry.actionLabel + ' ↗',
-            })
-          );
-        }
-
-        const shortDesc =
-          entry.description.length > 220
-            ? entry.description.slice(0, 217).trim() + '…'
-            : entry.description;
-
-        catalogListEl.appendChild(
-          el('div', { className: 'eenk-row' }, [
-            el('div', { className: 'eenk-row-main' }, [
-              titleEl,
-              el('div', { className: 'eenk-row-meta', text: metaParts.join(' · ') }),
-              shortDesc ? el('div', { className: 'eenk-row-desc', text: shortDesc }) : null,
+        const head = el(
+          'div',
+          {
+            className: 'eenk-item-head',
+            role: 'button',
+            tabindex: '0',
+            'aria-expanded': isExpanded ? 'true' : 'false',
+            onClick: () => toggleExpand(story),
+            onKeydown: (e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                toggleExpand(story);
+              }
+            },
+          },
+          [
+            buildThumbNode(story),
+            el('div', { className: 'eenk-main' }, [
+              el('div', { className: 'eenk-title', text: story.title }),
+              el('div', { className: 'eenk-meta' }, metaBits),
             ]),
-            el('div', { className: 'eenk-row-actions' }, actions),
-          ])
+            el('div', { className: 'eenk-right' }, rightControls),
+          ]
         );
+
+        const itemChildren = [head];
+
+        if (isExpanded) {
+          const drawerParts = [];
+
+          if (story.paragraphs.length > 0) {
+            drawerParts.push(
+              el(
+                'div',
+                { className: 'eenk-desc' },
+                story.paragraphs.map((p) => el('p', { text: p }))
+              )
+            );
+          } else if (isProbing) {
+            drawerParts.push(el('div', { className: 'eenk-note', text: 'Loading story metadata and cover…' }));
+          }
+
+          const infoLinks = [];
+          if (inst) {
+            infoLinks.push(
+              inst.isDirectory
+                ? el('a', {
+                    href: '/files?path=' + encodeURIComponent(inst.path),
+                    text: inst.path + '/',
+                  })
+                : el('span', { text: inst.path + (inst.size ? ' (' + formatSize(inst.size) + ')' : '') })
+            );
+          }
+          if (story.website) {
+            infoLinks.push(
+              el('a', {
+                href: story.website,
+                target: '_blank',
+                rel: 'noopener noreferrer',
+                text: 'Story website ↗',
+              })
+            );
+          }
+          if (story.saveFile) {
+            infoLinks.push(
+              el('span', {
+                text:
+                  'Save: ' +
+                  story.saveFile.name +
+                  (story.saveFile.size ? ' (' + formatSize(story.saveFile.size) + ')' : ''),
+              })
+            );
+          }
+          if (infoLinks.length > 0) {
+            drawerParts.push(el('div', { className: 'eenk-details-meta' }, infoLinks));
+          }
+
+          const actions = [];
+          if (story.saveFile && api && typeof api.pluginFile === 'function') {
+            actions.push(
+              el('a', {
+                className: 'eenk-btn eenk-btn-soft',
+                href: api.pluginFile(story.saveFile.name),
+                download: story.saveFile.name,
+                text:
+                  'Download save' +
+                  (story.saveFile.size ? ' (' + formatSize(story.saveFile.size) + ')' : ''),
+              })
+            );
+          }
+
+          if (cat) {
+            if (cat.installType === 'files' || cat.installType === 'eenk') {
+              const isInstalling = state.installingSlug === cat.slug;
+              const btn = el('button', {
+                type: 'button',
+                className: story.isInstalled ? 'eenk-btn' : 'eenk-btn eenk-btn-primary',
+                text: isInstalling
+                  ? 'Installing…'
+                  : story.isInstalled
+                  ? 'Reinstall'
+                  : 'Install',
+                onClick: () => handleCatalogInstall(cat),
+              });
+              btn.disabled = state.busy;
+              actions.push(btn);
+            } else if (cat.actionUrl) {
+              actions.push(
+                el('a', {
+                  className: 'eenk-btn',
+                  href: cat.actionUrl,
+                  target: '_blank',
+                  rel: 'noopener noreferrer',
+                  text: cat.actionLabel + ' ↗',
+                })
+              );
+            }
+          }
+
+          if (inst) {
+            const isConfirming = state.confirmDeletePath === inst.path;
+            if (isConfirming) {
+              const confirmBtn = el('button', {
+                type: 'button',
+                className: 'eenk-btn eenk-btn-danger',
+                text: 'Confirm delete',
+                onClick: () => handleDelete(inst.path, inst.isDirectory, story.title),
+              });
+              confirmBtn.disabled = state.busy;
+              const cancelBtn = el('button', {
+                type: 'button',
+                className: 'eenk-btn',
+                text: 'Cancel',
+                onClick: () => {
+                  state.confirmDeletePath = null;
+                  renderList();
+                },
+              });
+              cancelBtn.disabled = state.busy;
+              actions.push(confirmBtn, cancelBtn);
+            } else {
+              const rmBtn = el('button', {
+                type: 'button',
+                className: 'eenk-btn eenk-btn-danger',
+                text: 'Remove',
+                onClick: () => {
+                  state.confirmDeletePath = inst.path;
+                  renderList();
+                },
+              });
+              rmBtn.disabled = state.busy;
+              actions.push(rmBtn);
+            }
+          }
+
+          if (actions.length > 0) {
+            drawerParts.push(el('div', { className: 'eenk-actions' }, actions));
+          }
+
+          itemChildren.push(el('div', { className: 'eenk-drawer' }, drawerParts));
+        }
+
+        listWrapEl.appendChild(
+          el('div', { className: 'eenk-item' + (isExpanded ? ' expanded' : '') }, itemChildren)
+        );
+      }
+    }
+
+    function toggleExpand(story) {
+      if (state.expandedIds.has(story.id)) {
+        state.expandedIds.delete(story.id);
+        state.confirmDeletePath = null;
+        renderList();
+      } else {
+        state.expandedIds.add(story.id);
+        renderList();
+        maybeProbeStory(story);
       }
     }
 
     function renderAll() {
       refreshBtn.disabled = state.busy;
-      renderInstalled();
-      renderCatalog();
+      renderList();
     }
 
     async function refreshInstalled() {
@@ -1134,10 +1659,24 @@
           .filter((item) => item && item.name && !item.name.startsWith('.'))
           .filter((item) => item.isDirectory || /\.bin$/i.test(item.name))
           .sort((a, b) => a.name.localeCompare(b.name));
-        state.installedLoaded = true;
-      } catch (err) {
+      } catch (_) {
         state.installed = [];
-        state.installedLoaded = true;
+      }
+
+      if (api && api.dir) {
+        try {
+          const pluginFiles = await listDir(api.dir);
+          state.saves = pluginFiles.filter(
+            (f) => f && !f.isDirectory && f.name && /^save-.+\.sav$/i.test(f.name)
+          );
+        } catch (_) {
+          state.saves = [];
+        }
+      }
+
+      state.installedLoaded = true;
+      if (!state.userPickedFilter && state.installed.length === 0) {
+        state.filter = 'catalog';
       }
       renderAll();
     }
@@ -1145,7 +1684,7 @@
     async function loadCatalog(allowRelay) {
       state.catalogState = 'loading';
       state.catalogError = '';
-      renderCatalog();
+      renderList();
       try {
         state.catalog = await fetchCatalog({ api, allowRelay: !!allowRelay });
         state.catalogState = 'ready';
@@ -1154,7 +1693,7 @@
         state.catalogState = 'error';
         state.catalogError = (err && err.message) || 'network error';
       }
-      renderCatalog();
+      renderList();
     }
 
     async function handleDelete(fullPath, isDirectory, displayName) {
@@ -1185,9 +1724,25 @@
           api,
           onProgress: (p) => showBanner('info', p.label, p.pct),
         });
+        if (res.coverBitmap) {
+          state.localMeta[res.folderName] = {
+            probed: true,
+            title: res.title,
+            author: res.author,
+            coverBitmap: res.coverBitmap,
+          };
+        }
         showBanner(
           'ok',
-          'Installed "' + res.title + '" to ' + res.destDir + '/ (' + res.fileCount + ' files, ' + formatSize(res.totalBytes) + ')'
+          'Installed "' +
+            res.title +
+            '" to ' +
+            res.destDir +
+            '/ (' +
+            res.fileCount +
+            ' files, ' +
+            formatSize(res.totalBytes) +
+            ')'
         );
         await refreshInstalled();
       } catch (err) {
@@ -1231,7 +1786,14 @@
             const res = await installPreparedStory(pkg, {
               onProgress: (p) => showBanner('info', prefix + pkg.title + ': ' + p.label, p.pct),
             });
-            succeeded.push(res.title + ' (' + res.destDir + '/)');
+            state.localMeta[res.folderName] = {
+              probed: true,
+              title: pkg.title,
+              author: pkg.author,
+              fontName: pkg.fontName,
+              coverBitmap: pkg.coverBitmap || null,
+            };
+            succeeded.push(res.title);
           } catch (err) {
             failed.push(file.name + ': ' + err.message);
           }
@@ -1255,7 +1817,14 @@
             const res = await installPreparedStory(pkg, {
               onProgress: (p) => showBanner('info', prefix + pkg.title + ': ' + p.label, p.pct),
             });
-            succeeded.push(res.title + ' (' + res.destDir + '/)');
+            state.localMeta[res.folderName] = {
+              probed: true,
+              title: pkg.title,
+              author: pkg.author,
+              fontName: pkg.fontName,
+              coverBitmap: pkg.coverBitmap || null,
+            };
+            succeeded.push(res.title);
           } catch (err) {
             failed.push(err.message);
           }
@@ -1267,7 +1836,7 @@
           showBanner(
             'ok',
             succeeded.length === 1
-              ? 'Installed ' + succeeded[0]
+              ? 'Installed "' + succeeded[0] + '"'
               : 'Installed ' + succeeded.length + ' stories: ' + succeeded.join(', ')
           );
         } else if (succeeded.length > 0) {
@@ -1314,14 +1883,11 @@
         },
       },
       [
-        el('p', {
-          className: 'eenk-drop-title',
-          text: 'Drop .eenk story packages here — or click to browse',
-        }),
-        el('p', {
-          className: 'eenk-drop-hint',
-          text: 'Unpacks .eenk archives (.bin, .media, .epdfont) directly into /stories/<title>/. Multiple packages or raw .bin + sidecars supported.',
-        }),
+        el('span', { text: '⬇' }),
+        el('span', {}, [
+          el('strong', { text: 'Upload .eenk' }),
+          document.createTextNode(' — drop packages or .bin + sidecars here, or click to browse'),
+        ]),
       ]
     );
 
@@ -1332,39 +1898,29 @@
       }
     });
 
-    container.replaceChildren(
-      el('div', { className: 'eenk-header' }, [
-        el('div', {}, [
-          el('h2', { text: 'eenk Story Manager' }),
-          el('p', {
-            className: 'eenk-subtitle',
-            text: 'Install Ink interactive fiction stories for the eenk reader app.',
-          }),
-        ]),
-        refreshBtn,
-      ]),
+    const bodyEl = el('div', { className: 'eenk-body' }, [
       fileInput,
       dropZone,
       banner,
-      el('div', { className: 'eenk-section' }, [
-        el('div', { className: 'eenk-section-head' }, [
-          el('h3', { text: 'Installed Stories' }),
-          installedCountEl,
+      el('div', { className: 'eenk-toolbar' }, [tabsEl]),
+      listWrapEl,
+      catalogNoteEl,
+    ]);
+
+    container.replaceChildren(
+      el('div', { className: 'eenk-head' }, [
+        el('div', { className: 'eenk-head-left' }, [
+          el('h2', { text: 'eenk Story Manager' }),
+          summaryEl,
         ]),
-        installedListEl,
+        el('div', { className: 'eenk-head-actions' }, [refreshBtn, collapseBtn]),
       ]),
-      el('div', { className: 'eenk-section' }, [
-        el('div', { className: 'eenk-section-head' }, [
-          el('h3', { text: 'eenk Story Catalog' }),
-          catalogBtn,
-        ]),
-        catalogListEl,
-      ])
+      bodyEl
     );
 
     renderAll();
     refreshInstalled();
-    loadCatalog();
+    loadCatalog(false);
   }
 
   /* ── Registration & exports ─────────────────────────────────────────── */
@@ -1374,11 +1930,16 @@
     CATALOG_BASE_URL,
     STORIES_DIR,
     TEMP_DL_FILENAME,
+    fnv1a32,
     sanitizeSlug,
     folderNameFromTitle,
+    saveFileNameForStem,
     planPackageEntry,
     parseStoryMetadata,
+    extractMediaCover,
+    render1BitCoverToCanvas,
     formatSize,
+    htmlToParagraphs,
     stripHtmlToText,
     unpackZip,
     prepareLooseFiles,
@@ -1386,12 +1947,15 @@
     resolveCorsFriendlyUrl,
     extractExternalPackageUrl,
     resolveCatalogEntry,
+    mergeStoryEntries,
+    filterStories,
     listDir,
     ensureDir,
     uploadFile,
     deletePathRecursive,
     downloadRemoteBytes,
     fetchCatalog,
+    probeInstalledStoryOnSd,
     installPreparedStory,
     installCatalogEntry,
     mountPlugin,
@@ -1401,7 +1965,11 @@
     module.exports = exported;
   }
 
-  if (typeof root !== 'undefined' && root.CrossPoint && typeof root.CrossPoint.registerPlugin === 'function') {
+  if (
+    typeof root !== 'undefined' &&
+    root.CrossPoint &&
+    typeof root.CrossPoint.registerPlugin === 'function'
+  ) {
     root.CrossPoint.registerPlugin(mountPlugin);
   }
 })(typeof globalThis !== 'undefined' ? globalThis : window);
