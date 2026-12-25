@@ -13,9 +13,14 @@ namespace eenk_dsn {
 
 struct StoryEntry {
   std::string binPath;
+  std::string mediaPath;
   std::string title;
   std::string author;
   std::string fontStem;
+  uint32_t thumbOffset = 0;
+  uint32_t thumbSize = 0;
+  uint16_t thumbW = 0;
+  uint16_t thumbH = 0;
   bool hasMedia = false;
   bool hasSave = false;
 };

@@ -1,5 +1,6 @@
 #include "StoryLibrary.h"
 #include "DessenFs.h"
+#include "NeuUi.h"
 #include "PerfLog.h"
 
 #include <algorithm>
@@ -15,7 +16,13 @@ namespace eenk_dsn {
 
 namespace {
 
-constexpr int kGutter = 24;
+constexpr int kCardGap = 14;
+constexpr int kShadowOff = 6;
+
+uint32_t readU32LE(const uint8_t* p) {
+  return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+         (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
 
 bool hasBinExt(const std::string& name) {
   if (name.size() < 4) return false;
@@ -34,10 +41,167 @@ std::string stemFromPath(const std::string& path) {
   return base.empty() ? "Story" : base;
 }
 
+void drawTextClamped(int x, int y, int w, int h, const std::string& s,
+                     int font, int align, int flags) {
+  if (w <= 0 || h <= 0 || s.empty()) return;
+  int len = static_cast<int>(s.size());
+  if (len > 199) len = 199;
+  dsn_text_box(x, y, w, h, s.c_str(), len, font, align, 1, flags);
+  PerfLog::counters().textCalls++;
+}
+
+int measureTextW(const std::string& s, int font, int flags) {
+  if (s.empty()) return 0;
+  int len = static_cast<int>(s.size());
+  if (len > 199) len = 199;
+  unsigned packed = dsn_measure_text(s.c_str(), len, font, flags);
+  PerfLog::counters().measureCalls++;
+  PerfLog::counters().measureBytes += static_cast<uint32_t>(len);
+  return static_cast<int>(packed >> 16);
+}
+
+// Word-wrap a short title across up to `maxLines` lines using exact host metrics.
+std::vector<std::string> wrapTitleLines(const std::string& title, int maxWidth,
+                                        int font, int flags, int maxLines) {
+  std::vector<std::string> out;
+  if (title.empty() || maxWidth <= 0 || maxLines <= 0) return out;
+  if (measureTextW(title, font, flags) <= maxWidth || maxLines == 1) {
+    out.push_back(title);
+    return out;
+  }
+
+  std::vector<std::string> words;
+  size_t i = 0;
+  while (i < title.size()) {
+    while (i < title.size() && (title[i] == ' ' || title[i] == '\t')) ++i;
+    size_t j = i;
+    while (j < title.size() && title[j] != ' ' && title[j] != '\t') ++j;
+    if (j > i) words.push_back(title.substr(i, j - i));
+    i = j;
+  }
+  if (words.empty()) return out;
+
+  std::string cur;
+  for (size_t wi = 0; wi < words.size(); ++wi) {
+    if (static_cast<int>(out.size()) + 1 == maxLines) {
+      // Final allowed line: keep remaining words; host dsn_text_box ellipsizes cleanly if needed.
+      std::string rest = cur;
+      for (size_t k = wi; k < words.size(); ++k) {
+        if (!rest.empty()) rest.push_back(' ');
+        rest += words[k];
+      }
+      if (!rest.empty()) out.push_back(std::move(rest));
+      cur.clear();
+      break;
+    }
+    std::string candidate = cur.empty() ? words[wi] : (cur + " " + words[wi]);
+    if (!cur.empty() && measureTextW(candidate, font, flags) > maxWidth) {
+      out.push_back(std::move(cur));
+      cur = words[wi];
+    } else {
+      cur = std::move(candidate);
+    }
+  }
+  if (!cur.empty() && static_cast<int>(out.size()) < maxLines) {
+    out.push_back(std::move(cur));
+  }
+  return out;
+}
+
+// Fast single-read probe of `@thumbnail` inside a story's ENKM `.media` sidecar.
+void probeThumbnail(StoryEntry& out) {
+  if (!out.hasMedia) return;
+  std::string mp = eenk::mediaPathForStory(out.binPath.c_str());
+  if (mp.empty()) return;
+
+  // ENKM header is 8 bytes + 20 bytes per dictionary entry; 256 bytes covers up to 12 entries in 1 read.
+  uint8_t buf[256];
+  const int plen = static_cast<int>(mp.size());
+  const int got = dsn_fs_read_at(mp.c_str(), plen, 0, buf, static_cast<int>(sizeof(buf)));
+  PerfLog::counters().fsReadCalls++;
+  if (got > 0) PerfLog::counters().fsReadBytes += static_cast<uint32_t>(got);
+  if (got < 28 || readU32LE(buf) != 0x4D4B4E45u) return;  // "ENKM"
+
+  const uint32_t numEntries = std::min<uint32_t>(readU32LE(buf + 4), 256u);
+  const uint32_t targetHash = eenk::fnv1a32("@thumbnail");
+
+  auto inspectEntry = [&](const uint8_t* p) -> bool {
+    if (readU32LE(p) != targetHash) return false;
+    const uint32_t offset = readU32LE(p + 4);
+    const uint32_t size = readU32LE(p + 8);
+    const uint32_t w = readU32LE(p + 12);
+    const uint32_t h = readU32LE(p + 16);
+    if (size > 0 && size <= 16384 && w > 0 && w <= 256 && h > 0 && h <= 256) {
+      out.mediaPath = mp;
+      out.thumbOffset = offset;
+      out.thumbSize = size;
+      out.thumbW = static_cast<uint16_t>(w);
+      out.thumbH = static_cast<uint16_t>(h);
+      return true;
+    }
+    return false;
+  };
+
+  const uint32_t inFirst = std::min<uint32_t>(numEntries, static_cast<uint32_t>((got - 8) / 20));
+  for (uint32_t i = 0; i < inFirst; ++i) {
+    if (inspectEntry(buf + 8 + i * 20)) return;
+  }
+
+  // Fallback for media sidecars with > 12 entries.
+  for (uint32_t i = inFirst; i < numEntries; ) {
+    const uint32_t batch = std::min<uint32_t>(12u, numEntries - i);
+    const int want = static_cast<int>(batch * 20u);
+    const int n = dsn_fs_read_at(mp.c_str(), plen, 8u + i * 20u, buf, want);
+    PerfLog::counters().fsReadCalls++;
+    if (n > 0) PerfLog::counters().fsReadBytes += static_cast<uint32_t>(n);
+    if (n < 20) break;
+    const uint32_t avail = static_cast<uint32_t>(n / 20);
+    for (uint32_t j = 0; j < avail; ++j) {
+      if (inspectEntry(buf + j * 20)) return;
+    }
+    i += avail;
+  }
+}
+
+void drawThumbnail(const StoryEntry& e, int x, int y, int maxW, int maxH) {
+  if (e.thumbSize == 0 || e.thumbW == 0 || e.thumbH == 0 || e.mediaPath.empty()) return;
+  const int fileRowBytes = (static_cast<int>(e.thumbW) + 7) / 8;
+  const int drawW = std::min<int>(e.thumbW, maxW);
+  const int drawH = std::min<int>(e.thumbH, maxH);
+  if (drawW <= 0 || drawH <= 0 || fileRowBytes <= 0) return;
+
+  const int expectedBytes = fileRowBytes * drawH;
+  if (expectedBytes <= 0 || expectedBytes > 16384) return;
+
+  std::vector<uint8_t> pixels(static_cast<size_t>(expectedBytes));
+  const int got = dsn_fs_read_at(e.mediaPath.c_str(), static_cast<int>(e.mediaPath.size()),
+                                 e.thumbOffset, pixels.data(), expectedBytes);
+  PerfLog::counters().fsReadCalls++;
+  if (got > 0) PerfLog::counters().fsReadBytes += static_cast<uint32_t>(got);
+  if (got < expectedBytes) return;
+
+  const int drawRowBytes = (drawW + 7) / 8;
+  if (drawRowBytes < fileRowBytes) {
+    for (int r = 1; r < drawH; ++r) {
+      std::memmove(pixels.data() + r * drawRowBytes,
+                   pixels.data() + r * fileRowBytes,
+                   static_cast<size_t>(drawRowBytes));
+    }
+  }
+
+  const int bmpBytes = drawRowBytes * drawH;
+  dsn_bitmap(x, y, drawW, drawH, pixels.data(), bmpBytes,
+             drawW, drawH, DSN_BITMAP_MASK, DSN_BITMAP_CENTER, DSN_BLACK, 0);
+  PerfLog::counters().bitmapCalls++;
+  PerfLog::counters().bitmapBytes += static_cast<uint32_t>(bmpBytes);
+}
+
 bool probeStoryEntry(const std::string& binPath, StoryEntry& out) {
   uint8_t hdr[eenk::StoryMetadata::SIZE];
   const int plen = static_cast<int>(binPath.size());
   const int got = dsn_fs_read_at(binPath.c_str(), plen, 0, hdr, static_cast<int>(sizeof(hdr)));
+  PerfLog::counters().fsReadCalls++;
+  if (got > 0) PerfLog::counters().fsReadBytes += static_cast<uint32_t>(got);
   if (got < 16) return false;
 
   out = StoryEntry{};
@@ -59,14 +223,8 @@ bool probeStoryEntry(const std::string& binPath, StoryEntry& out) {
 
   std::string savePath = makeAppSavePath(binPath.c_str());
   out.hasSave = fileExists(savePath.c_str());
+  probeThumbnail(out);
   return true;
-}
-
-void drawTextClamped(int x, int y, int w, int h, const std::string& s,
-                     int font, int align, int flags) {
-  int len = static_cast<int>(s.size());
-  if (len > 199) len = 199;
-  dsn_text_box(x, y, w, h, s.c_str(), len, font, align, 1, flags);
 }
 
 void scanRoot(const char* root, std::vector<StoryEntry>& out) {
@@ -111,10 +269,16 @@ void StoryLibrary::scan() {
     return a.title < b.title;
   });
 
+  size_t thumbs = 0;
+  for (const auto& e : _entries) {
+    if (e.thumbSize > 0) ++thumbs;
+  }
+
   const uint32_t dt = PerfLog::nowSec() - t0;
   const PerfCounters dc = PerfLog::snapshot() - c0;
-  PerfLog::logf("LIB_SCAN stories=%u dt=%us fs_reads=%u(%uB) heap=%u/%uKB",
-                static_cast<unsigned>(_entries.size()), static_cast<unsigned>(dt),
+  PerfLog::logf("LIB_SCAN stories=%u thumbs=%u dt=%us fs_reads=%u(%uB) heap=%u/%uKB",
+                static_cast<unsigned>(_entries.size()), static_cast<unsigned>(thumbs),
+                static_cast<unsigned>(dt),
                 static_cast<unsigned>(dc.fsReadCalls), static_cast<unsigned>(dc.fsReadBytes),
                 static_cast<unsigned>(eenk_heap_used() / 1024),
                 static_cast<unsigned>(eenk_heap_capacity() / 1024));
@@ -124,23 +288,34 @@ void StoryLibrary::scan() {
 int StoryLibrary::rowHeight(const dsn_device_info& dev) const {
   const int bodyH = dsn_line_height(DSN_FONT_BODY);
   const int smallH = dsn_line_height(DSN_FONT_SMALL);
-  const int minTap = dev.min_touch > 0 ? static_cast<int>(dev.min_touch) : 56;
-  return std::max(minTap, bodyH + smallH + 22);
+  const int minCard = std::max(108, bodyH * 2 + smallH * 2 + 28);
+  const int barH = bodyH + 16;
+  const int topY = 8 + barH + 16;
+  const int bottomLimit = static_cast<int>(dev.height) - static_cast<int>(dev.hint_height) - 24;
+  const int avail = std::max(minCard, bottomLimit - topY);
+
+  // Target 160px tall cards (4px border + 152px native @thumbnail + 4px border),
+  // matching native eenk's 4-card-per-page library layout on 466x788 / 480x800.
+  constexpr int kIdealCardH = 160;
+  if (avail >= kIdealCardH * 2 + kCardGap) {
+    return kIdealCardH;
+  }
+  return std::min(kIdealCardH, std::max(minCard, avail));
 }
 
 int StoryLibrary::rowsPerPage(const dsn_device_info& dev) const {
   const int bodyH = dsn_line_height(DSN_FONT_BODY);
-  const int smallH = dsn_line_height(DSN_FONT_SMALL);
   const int barH = bodyH + 16;
-  const int topY = 8 + barH + 14;
-  const int bottomLimit = static_cast<int>(dev.height) - static_cast<int>(dev.hint_height) - smallH - 22;
+  const int topY = 8 + barH + 16;
+  const int bottomLimit = static_cast<int>(dev.height) - static_cast<int>(dev.hint_height) - 24;
   const int avail = bottomLimit - topY;
-  const int rh = rowHeight(dev) + 8;
-  return std::max(1, avail / rh);
+  const int rh = rowHeight(dev);
+  return std::max(1, (avail + kCardGap) / (rh + kCardGap));
 }
 
 void StoryLibrary::draw(const dsn_device_info& dev, int selected, int pageOffset,
                         const char* statusOverride) const {
+  (void)statusOverride;
   const int w = dev.width;
   const int h = dev.height;
   const int bodyH = dsn_line_height(DSN_FONT_BODY);
@@ -148,68 +323,114 @@ void StoryLibrary::draw(const dsn_device_info& dev, int selected, int pageOffset
   const int barH = bodyH + 16;
 
   dsn_set_clip(0, 0, -1, -1);
-  dsn_back_button(0, 0, 0, 0);
   dsn_clear();
 
-  // Top bar: bold root title + count detail on right + hairline rule
-  drawTextClamped(kGutter, 8, w - kGutter * 2, barH, "eenk", DSN_FONT_BODY, DSN_ALIGN_LEFT, DSN_TEXT_BOLD);
-  char countBuf[32];
-  std::snprintf(countBuf, sizeof(countBuf), "%u %s", static_cast<unsigned>(_entries.size()),
-                _entries.size() == 1 ? "story" : "stories");
-  drawTextClamped(kGutter, 8, w - kGutter * 2, barH, countBuf, DSN_FONT_SMALL, DSN_ALIGN_RIGHT, 0);
-  dsn_line(kGutter, 8 + barH, w - kGutter, 8 + barH, 1, DSN_LIGHT_GRAY);
+  // Top bar (dessen screen standard): back arrow (exit to launcher on touch),
+  // bold title, story count / page counter on the right, solid black rule.
+  neu::drawBackArrow(neu::kGutter, 8, barH);
+  drawTextClamped(neu::kGutter + 32, 8, w - neu::kGutter * 2 - 140, barH, "eenk",
+                  DSN_FONT_BODY, DSN_ALIGN_LEFT, DSN_TEXT_BOLD);
 
-  const int contentTop = 8 + barH + 14;
-  const int footerY = h - static_cast<int>(dev.hint_height) - smallH - 10;
+  const int perPage = rowsPerPage(dev);
+  const int totalPages = _entries.empty()
+                             ? 1
+                             : (static_cast<int>(_entries.size()) + perPage - 1) / perPage;
+  const int curPage = _entries.empty() ? 1 : (pageOffset / perPage + 1);
+
+  char rightBuf[48];
+  if (totalPages > 1) {
+    std::snprintf(rightBuf, sizeof(rightBuf), "%d / %d", curPage, totalPages);
+  } else {
+    std::snprintf(rightBuf, sizeof(rightBuf), "%u %s", static_cast<unsigned>(_entries.size()),
+                  _entries.size() == 1 ? "story" : "stories");
+  }
+  drawTextClamped(w - neu::kGutter - 120, 8, 120, barH, rightBuf,
+                  DSN_FONT_SMALL, DSN_ALIGN_RIGHT, 0);
+  dsn_line(neu::kGutter, 8 + barH, w - neu::kGutter, 8 + barH, 1, DSN_BLACK);
+
+  const int contentTop = 8 + barH + 16;
+  const int bottomLimit = h - static_cast<int>(dev.hint_height) - 24;
 
   if (_entries.empty()) {
-    const int midY = contentTop + (footerY - contentTop) / 2 - bodyH;
-    drawTextClamped(kGutter, midY, w - kGutter * 2, bodyH, "No stories found",
+    const int midY = contentTop + (bottomLimit - contentTop) / 2 - bodyH;
+    drawTextClamped(neu::kGutter, midY, w - neu::kGutter * 2, bodyH, "No stories found",
                     DSN_FONT_BODY, DSN_ALIGN_CENTER, DSN_TEXT_BOLD);
-    drawTextClamped(kGutter, midY + bodyH + 8, w - kGutter * 2, smallH,
+    drawTextClamped(neu::kGutter, midY + bodyH + 8, w - neu::kGutter * 2, smallH,
                     "Add .bin stories to /stories/ on your SD card.",
                     DSN_FONT_SMALL, DSN_ALIGN_CENTER, 0);
   } else {
+    if (pageOffset > 0) {
+      neu::drawUpTriangle(w / 2, 8 + barH + 5);
+    }
+
     const int rh = rowHeight(dev);
-    const int perPage = rowsPerPage(dev);
+    const int cardX = neu::kGutter;
+    const int cardW = w - neu::kGutter * 2 - kShadowOff;
     const int endIdx = std::min(static_cast<int>(_entries.size()), pageOffset + perPage);
 
     for (int i = pageOffset; i < endIdx; ++i) {
       const StoryEntry& e = _entries[static_cast<size_t>(i)];
-      const int y = contentTop + (i - pageOffset) * (rh + 8);
+      const int y = contentTop + (i - pageOffset) * (rh + kCardGap);
       const bool isSel = (i == selected);
+      const int borderW = isSel ? 4 : 3;
 
-      if (isSel) {
-        dsn_fill_round(kGutter, y, w - kGutter * 2, rh, DSN_BLACK, 10, DSN_CORNERS_ALL);
-      } else {
-        dsn_stroke(kGutter, y, w - kGutter * 2, rh, DSN_BLACK, 1, 10, DSN_CORNERS_ALL);
+      // Neubrutalist card: thick sharp border, hard offset drop shadow on selection.
+      neu::drawBox(cardX, y, cardW, rh, borderW, isSel ? kShadowOff : 0);
+
+      const int inX = cardX + borderW;
+      const int inY = y + borderW;
+      const int inW = cardW - borderW * 2;
+      const int inH = rh - borderW * 2;
+
+      int textX = inX + 14;
+      if (e.thumbSize > 0 && e.thumbW > 0 && e.thumbH > 0) {
+        const int drawW = std::min<int>(e.thumbW, inH);
+        const int drawH = std::min<int>(e.thumbH, inH);
+        const int tx = inX;
+        const int ty = inY + (inH - drawH) / 2;
+        drawThumbnail(e, tx, ty, drawW, drawH);
+        // Crisp 2px vertical separator between thumbnail and card copy
+        dsn_fill(tx + drawW, inY, 2, inH, DSN_BLACK);
+        textX = tx + drawW + 14;
       }
 
-      const int textFlags = isSel ? DSN_TEXT_INVERTED : 0;
-      const int innerX = kGutter + 16;
-      const int innerW = w - kGutter * 2 - 32;
+      const int textW = (inX + inW - 12) - textX;
+      if (textW <= 16) continue;
 
-      drawTextClamped(innerX, y + 8, innerW, bodyH, e.title,
-                      DSN_FONT_BODY, DSN_ALIGN_LEFT, DSN_TEXT_BOLD | textFlags);
+      const bool hasAuthor = !e.author.empty();
+      const int maxTitleLines = (inH >= bodyH * 3 + smallH + 20) ? 3 : 2;
+      const auto titleLines =
+          wrapTitleLines(e.title, textW, DSN_FONT_BODY, DSN_TEXT_BOLD, maxTitleLines);
 
-      std::string subtitle = e.author.empty() ? "Interactive Fiction" : e.author;
-      if (e.hasSave) subtitle += " - In progress";
-      drawTextClamped(innerX, y + 10 + bodyH, innerW, smallH, subtitle,
-                      DSN_FONT_SMALL, DSN_ALIGN_LEFT, textFlags);
+      const int lineGap = 2;
+      int blockH = static_cast<int>(titleLines.size()) * (bodyH + lineGap);
+      if (hasAuthor) blockH += 4 + smallH;
+      if (e.hasSave) blockH += 6 + std::max(smallH, 16);
+
+      int ty = inY + std::max(6, (inH - blockH) / 2);
+      for (const auto& tl : titleLines) {
+        drawTextClamped(textX, ty, textW, bodyH, tl, DSN_FONT_BODY, DSN_ALIGN_LEFT, DSN_TEXT_BOLD);
+        ty += bodyH + lineGap;
+      }
+
+      if (hasAuthor) {
+        ty += 4;
+        drawTextClamped(textX, ty, textW, smallH, e.author, DSN_FONT_SMALL, DSN_ALIGN_LEFT, 0);
+        ty += smallH;
+      }
+
+      if (e.hasSave) {
+        ty += 6;
+        const int statusH = std::max(smallH, 16);
+        neu::drawSaveIcon(textX, ty + (statusH - 14) / 2, DSN_BLACK);
+        drawTextClamped(textX + 20, ty, textW - 20, statusH, "In progress",
+                        DSN_FONT_SMALL, DSN_ALIGN_LEFT, 0);
+      }
     }
 
-    // Footer status line
-    const int totalPages = (static_cast<int>(_entries.size()) + perPage - 1) / perPage;
-    const int curPage = pageOffset / perPage + 1;
-    char foot[64];
-    if (statusOverride && statusOverride[0]) {
-      std::snprintf(foot, sizeof(foot), "%s", statusOverride);
-    } else if (totalPages > 1) {
-      std::snprintf(foot, sizeof(foot), "Page %d of %d", curPage, totalPages);
-    } else {
-      std::snprintf(foot, sizeof(foot), "Select a story to play");
+    if (endIdx < static_cast<int>(_entries.size())) {
+      neu::drawDownTriangle(w / 2, bottomLimit + 8);
     }
-    drawTextClamped(kGutter, footerY, w - kGutter * 2, smallH, foot, DSN_FONT_SMALL, DSN_ALIGN_CENTER, 0);
   }
 
   static const char kHints[] = "Exit\nOpen\nUp\nDown";
@@ -247,8 +468,6 @@ int StoryLibrary::run(const dsn_device_info& dev, int initialSelection) {
 
     switch (type) {
       case DSN_EV_PREV:
-      case DSN_EV_SWIPE_DOWN:
-      case DSN_EV_SWIPE_RIGHT:
         if (selected > 0) {
           --selected;
           if (selected < pageOffset) pageOffset = (selected / perPage) * perPage;
@@ -257,11 +476,27 @@ int StoryLibrary::run(const dsn_device_info& dev, int initialSelection) {
         break;
 
       case DSN_EV_NEXT:
-      case DSN_EV_SWIPE_UP:
-      case DSN_EV_SWIPE_LEFT:
         if (selected + 1 < count) {
           ++selected;
           if (selected >= pageOffset + perPage) pageOffset = (selected / perPage) * perPage;
+          dirty = true;
+        }
+        break;
+
+      case DSN_EV_SWIPE_DOWN:
+      case DSN_EV_SWIPE_RIGHT:
+        if (pageOffset > 0) {
+          pageOffset = std::max(0, pageOffset - perPage);
+          selected = pageOffset;
+          dirty = true;
+        }
+        break;
+
+      case DSN_EV_SWIPE_UP:
+      case DSN_EV_SWIPE_LEFT:
+        if (pageOffset + perPage < count) {
+          pageOffset += perPage;
+          selected = pageOffset;
           dirty = true;
         }
         break;
@@ -273,12 +508,30 @@ int StoryLibrary::run(const dsn_device_info& dev, int initialSelection) {
         const int tx = static_cast<int>(DSN_EV_X(ev));
         const int ty = static_cast<int>(DSN_EV_Y(ev));
         const int bodyH = dsn_line_height(DSN_FONT_BODY);
-        const int contentTop = 8 + (bodyH + 16) + 14;
+        const int barH = bodyH + 16;
+        const int contentTop = 8 + barH + 16;
+        const int bottomLimit = static_cast<int>(dev.height) - static_cast<int>(dev.hint_height) - 24;
+
+        // Top chevron strip -> previous page
+        if (pageOffset > 0 && ty >= 8 + barH && ty < contentTop) {
+          pageOffset = std::max(0, pageOffset - perPage);
+          selected = pageOffset;
+          dirty = true;
+          break;
+        }
+        // Bottom chevron strip -> next page
+        if (pageOffset + perPage < count && ty >= bottomLimit) {
+          pageOffset += perPage;
+          selected = pageOffset;
+          dirty = true;
+          break;
+        }
+
         const int rh = rowHeight(dev);
         const int endIdx = std::min(count, pageOffset + perPage);
-        if (tx >= kGutter && tx < static_cast<int>(dev.width) - kGutter) {
+        if (tx >= neu::kGutter && tx < static_cast<int>(dev.width) - neu::kGutter) {
           for (int i = pageOffset; i < endIdx; ++i) {
-            const int ry = contentTop + (i - pageOffset) * (rh + 8);
+            const int ry = contentTop + (i - pageOffset) * (rh + kCardGap);
             if (ty >= ry && ty < ry + rh) {
               return i;
             }

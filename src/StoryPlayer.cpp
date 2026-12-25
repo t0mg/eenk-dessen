@@ -65,38 +65,6 @@ bool hitContains(int x, int y, int rx, int ry, int rw, int rh) {
   return rw > 0 && rh > 0 && x >= rx && x < rx + rw && y >= ry && y < ry + rh;
 }
 
-// 14x7 filled triangles matching eenk firmware's GfxRenderer::drawDownTriangleIcon /
-// drawUpTriangleIcon. Blitted via dsn_bitmap so desktop and CrossPoint render identically.
-static constexpr uint8_t kDownTriangle14x7[14] = {
-    0xFF, 0xFC,  // 14 px
-    0x7F, 0xF8,  // 12 px
-    0x3F, 0xF0,  // 10 px
-    0x1F, 0xE0,  //  8 px
-    0x0F, 0xC0,  //  6 px
-    0x07, 0x80,  //  4 px
-    0x03, 0x00,  //  2 px
-};
-
-static constexpr uint8_t kUpTriangle14x7[14] = {
-    0x03, 0x00,  //  2 px
-    0x07, 0x80,  //  4 px
-    0x0F, 0xC0,  //  6 px
-    0x1F, 0xE0,  //  8 px
-    0x3F, 0xF0,  // 10 px
-    0x7F, 0xF8,  // 12 px
-    0xFF, 0xFC,  // 14 px
-};
-
-void drawDownTriangle(int centerX, int y) {
-  dsn_bitmap(centerX - 7, y, 14, 7, kDownTriangle14x7, sizeof(kDownTriangle14x7),
-             14, 7, DSN_BITMAP_BW, DSN_BITMAP_CENTER, DSN_BLACK, 0);
-}
-
-void drawUpTriangle(int centerX, int y) {
-  dsn_bitmap(centerX - 7, y, 14, 7, kUpTriangle14x7, sizeof(kUpTriangle14x7),
-             14, 7, DSN_BITMAP_BW, DSN_BITMAP_CENTER, DSN_BLACK, 0);
-}
-
 }  // namespace
 
 int StoryPlayer::narrativeLineHeight() const {
@@ -133,7 +101,7 @@ void StoryPlayer::updateContentHeight(const dsn_device_info& dev) {
     _totalContentH = _totalNarrativeH + _choiceMetrics.totalHeight;
   } else if (_storyEnded) {
     const int bodyH = dsn_line_height(DSN_FONT_BODY);
-    const int endBtnH = std::max(48, bodyH + 22);
+    const int endBtnH = std::max(52, bodyH + 22);
     _totalContentH = _totalNarrativeH + 16 + bodyH + 16 + endBtnH + 12;
   } else {
     _totalContentH = _totalNarrativeH;
@@ -210,8 +178,10 @@ void StoryPlayer::showLoadingScreen(const dsn_device_info& dev, const std::strin
   const int smallH = dsn_line_height(DSN_FONT_SMALL);
 
   const std::string title = probeStoryTitle(storyBinPath);
-  const int cardW = std::min(w - kMarginX * 2, 380);
-  const int cardH = bodyH + smallH + 46;
+  const int cardW = std::min(w - kMarginX * 2 - 8, 380);
+  const int topH = bodyH + 28;
+  const int botH = smallH + 22;
+  const int cardH = topH + botH;
   const int cardX = (w - cardW) / 2;
   const int cardY = (h - cardH) / 2;
 
@@ -219,12 +189,14 @@ void StoryPlayer::showLoadingScreen(const dsn_device_info& dev, const std::strin
   dsn_back_button(0, 0, 0, 0);
   dsn_clear();
 
-  dsn_stroke(cardX, cardY, cardW, cardH, DSN_BLACK, 2, 12, DSN_CORNERS_ALL);
-  drawTextClamped(cardX + 18, cardY + 14, cardW - 36, bodyH, title,
+  // Sharp neubrutalist loading box (hard drop shadow + inverted status band).
+  neu::drawBox(cardX, cardY, cardW, cardH, /*borderW=*/4, /*shadowOff=*/8);
+  drawTextClamped(cardX + 16, cardY + 4, cardW - 32, topH - 4, title,
                   DSN_FONT_BODY, DSN_ALIGN_CENTER, DSN_TEXT_BOLD);
-  drawTextClamped(cardX + 18, cardY + 22 + bodyH, cardW - 36, smallH,
+  dsn_fill(cardX + 4, cardY + topH, cardW - 8, botH - 4, DSN_BLACK);
+  drawTextClamped(cardX + 16, cardY + topH, cardW - 32, botH - 4,
                   isResume ? "Resuming story..." : "Loading story...",
-                  DSN_FONT_SMALL, DSN_ALIGN_CENTER, 0);
+                  DSN_FONT_SMALL, DSN_ALIGN_CENTER, DSN_TEXT_BOLD | DSN_TEXT_INVERTED);
   dsn_refresh();
 }
 
@@ -679,11 +651,15 @@ void StoryPlayer::rebuildLayout(const dsn_device_info& dev) {
     if (para.isOld) {
       sawOld = true;
     } else if (sawOld && !insertedSep) {
-      VisualLine sep;
-      sep.isSeparator = true;
-      sep.drawHeight = 16;
-      sep.totalHeight = 24;
-      _lines.push_back(std::move(sep));
+      // Custom .epdfont stories already halftone previous turns; only draw an
+      // explicit turn separator when using the native CrossPoint font.
+      if (!_font.isLoaded()) {
+        VisualLine sep;
+        sep.isSeparator = true;
+        sep.drawHeight = 16;
+        sep.totalHeight = 24;
+        _lines.push_back(std::move(sep));
+      }
       insertedSep = true;
     }
 
@@ -722,7 +698,7 @@ void StoryPlayer::rebuildLayout(const dsn_device_info& dev) {
   // Lay out choices (or story-ended menu button) below narrative
   _choiceMetrics.marginY = 12;
   _choiceMetrics.choicePadding = kChoiceGap;
-  const int choiceTextW = contentW - kChoicePadX * 2;
+  const int choiceTextW = contentW - kChoiceIndicatorW - 8;
   int choicesSum = 0;
 
   for (const auto& ch : _choices) {
@@ -735,7 +711,7 @@ void StoryPlayer::rebuildLayout(const dsn_device_info& dev) {
     if (cl.lines.empty()) {
       cl.lines.push_back({eenk::StyledRun(ch.rawText, eenk::TextStyle::Regular)});
     }
-    cl.height = std::max(44, static_cast<int>(cl.lines.size()) * lh + kChoicePadY * 2);
+    cl.height = std::max(52, static_cast<int>(cl.lines.size()) * lh + kChoicePadY * 2);
     _choiceMetrics.blockHeights.push_back(cl.height);
     choicesSum += cl.height + kChoiceGap;
     _choiceLayouts.push_back(std::move(cl));
@@ -769,14 +745,10 @@ void StoryPlayer::rebuildLayout(const dsn_device_info& dev) {
 void StoryPlayer::drawTopBar(const dsn_device_info& dev, int barH) const {
   const int w = dev.width;
   const int barY = 8;
+  const int arrowMidY = barY + barH / 2;
 
   // Back arrow (top-left) — matches dessen screen standard
-  const int arrowX = kMarginX;
-  const int arrowMidY = barY + barH / 2;
-  dsn_line(arrowX, arrowMidY, arrowX + 12, arrowMidY - 9, 3, DSN_BLACK);
-  dsn_line(arrowX, arrowMidY, arrowX + 12, arrowMidY + 9, 3, DSN_BLACK);
-  dsn_line(arrowX + 2, arrowMidY, arrowX + 20, arrowMidY, 3, DSN_BLACK);
-  dsn_back_button(0, 0, kMarginX + 44, barY + barH);
+  neu::drawBackArrow(kMarginX, barY, barH);
 
   // Story title
   const std::string title = _meta.title[0] ? std::string(_meta.title) : std::string("eenk");
@@ -802,33 +774,40 @@ void StoryPlayer::drawChoicePill(const dsn_device_info& dev, size_t idx, int cy,
   const int lh = narrativeLineHeight();
   const ChoiceLayout& cl = _choiceLayouts[idx];
 
-  // Clear the pill rectangle first so in-place repaints leave zero stale ink.
-  dsn_fill(kMarginX, cy, contentW, cl.height, DSN_WHITE);
+  // Clear the choice row (including the 4px side bleed of the black selection bar).
+  const int barX = std::max(0, kMarginX - 4);
+  const int barW = std::min(static_cast<int>(dev.width) - barX, contentW + 8);
+  dsn_fill(barX, cy, barW, cl.height, DSN_WHITE);
 
-  // Visual states:
-  //   - Activated/pressed on an unselected pill -> solid black fill (instant tap highlight)
-  //   - Activated/pressed on an already-selected pill -> inverted thick-border flash
-  //   - Normal selected -> solid black fill, white text
-  //   - Normal unselected -> 1px black outline, black text
+  // Original eenk neubrutalist choice style (matches test_choices_touch.bmp):
+  //   - Selected (or newly tapped unselected) -> crisp solid black bar + white ▸ + white text
+  //   - Activated/pressed on already-selected -> white blink with thick 3px black border + black ▸
+  //   - Normal unselected -> clean unboxed black text indented by kChoiceIndicatorW
   const bool filledBlack = isPressed ? !isSelected : isSelected;
   if (filledBlack) {
-    dsn_fill_round(kMarginX, cy, contentW, cl.height, DSN_BLACK, 8, DSN_CORNERS_ALL);
-  } else {
-    const int strokeW = isPressed ? 3 : 1;
-    dsn_stroke(kMarginX, cy, contentW, cl.height, DSN_BLACK, strokeW, 8, DSN_CORNERS_ALL);
+    dsn_fill(barX, cy, barW, cl.height, DSN_BLACK);
+  } else if (isPressed) {
+    neu::drawBox(barX, cy, barW, cl.height, /*borderW=*/3, /*shadowOff=*/0);
   }
 
   const int textColor = filledBlack ? DSN_WHITE : DSN_BLACK;
   const int textFlags = filledBlack ? DSN_TEXT_INVERTED : 0;
-  int ly = cy + kChoicePadY;
+  const int textTotalH = static_cast<int>(cl.lines.size()) * lh;
+  int ly = cy + std::max(kChoicePadY, (cl.height - textTotalH) / 2);
+
+  if (filledBlack || isPressed) {
+    neu::drawRightTriangle(kMarginX + 4, ly + lh / 2, textColor);
+  }
+
+  const int textX = kMarginX + kChoiceIndicatorW;
+  const int textW = contentW - kChoiceIndicatorW - 8;
   for (const auto& lineRuns : cl.lines) {
     if (_font.isLoaded()) {
-      _font.drawRuns(kMarginX + kChoicePadX, ly, contentW - kChoicePadX * 2, lineRuns, textColor);
+      _font.drawRuns(textX, ly, textW, lineRuns, textColor);
     } else {
       std::string plain;
       for (const auto& r : lineRuns) plain += r.text;
-      drawTextClamped(kMarginX + kChoicePadX, ly, contentW - kChoicePadX * 2, lh,
-                      plain, DSN_FONT_BODY, DSN_ALIGN_LEFT, textFlags);
+      drawTextClamped(textX, ly, textW, lh, plain, DSN_FONT_BODY, DSN_ALIGN_LEFT, textFlags);
     }
     ly += lh;
   }
@@ -951,7 +930,7 @@ void StoryPlayer::draw(const dsn_device_info& dev) {
       const int triY = sepY + 10;
       if (sepY >= vpTop && triY + 7 <= vpBot) {
         dsn_fill(kMarginX, sepY, contentW, 2, DSN_BLACK);
-        drawDownTriangle(w / 2, triY);
+        neu::drawDownTriangle(w / 2, triY);
         inlineIndicatorDrawn = true;
         _inlineIndicatorRect = {kMarginX, std::max(vpTop, sepY - 8), contentW,
                                 std::min(vpBot, triY + 24) - std::max(vpTop, sepY - 8)};
@@ -993,16 +972,19 @@ void StoryPlayer::draw(const dsn_device_info& dev) {
         drawTextClamped(kMarginX, endY, contentW, bodyH, "-- The End --",
                         DSN_FONT_BODY, DSN_ALIGN_CENTER, DSN_TEXT_BOLD);
       }
-      const int endBtnH = std::max(48, bodyH + 22);
+      const int endBtnH = std::max(52, bodyH + 22);
       const int btnY = endY + bodyH + 16;
       if (btnY + endBtnH > vpTop && btnY < vpBot) {
-        dsn_fill_round(kMarginX, btnY, contentW, endBtnH, DSN_BLACK, 8, DSN_CORNERS_ALL);
-        drawTextClamped(kMarginX + kChoicePadX, btnY, contentW - kChoicePadX * 2, endBtnH,
-                        "Story Menu", DSN_FONT_BODY, DSN_ALIGN_CENTER, DSN_TEXT_INVERTED);
+        const int barX = std::max(0, kMarginX - 4);
+        const int barW = std::min(w - barX, contentW + 8);
+        dsn_fill(barX, btnY, barW, endBtnH, DSN_BLACK);
+        neu::drawRightTriangle(kMarginX + 4, btnY + endBtnH / 2, DSN_WHITE);
+        drawTextClamped(kMarginX + kChoiceIndicatorW, btnY, contentW - kChoiceIndicatorW, endBtnH,
+                        "Story Menu", DSN_FONT_BODY, DSN_ALIGN_LEFT, DSN_TEXT_BOLD | DSN_TEXT_INVERTED);
         const int hitTop = std::max(vpTop, btnY);
         const int hitBot = std::min(vpBot, btnY + endBtnH);
         if (hitBot > hitTop) {
-          _endMenuBtnRect = {kMarginX, hitTop, contentW, hitBot - hitTop};
+          _endMenuBtnRect = {barX, hitTop, barW, hitBot - hitTop};
         }
       }
     }
@@ -1015,7 +997,7 @@ void StoryPlayer::draw(const dsn_device_info& dev) {
       (_choicesRevealed && !isAllChoicesVisible(dev) && _scrollY < maxScroll) ||
       (!_choicesRevealed && (!_choices.empty() || _storyEnded) && !inlineIndicatorDrawn);
   if (showBottomTri) {
-    drawDownTriangle(w / 2, vpBot + 9);
+    neu::drawDownTriangle(w / 2, vpBot + 9);
   }
 
   if (!_choicesRevealed || !isAnyChoiceVisible(dev)) {
@@ -1278,8 +1260,10 @@ bool StoryPlayer::runConfirmDialog(const dsn_device_info& dev, const char* title
   const int w = dev.width;
   const int h = dev.height - static_cast<int>(dev.hint_height);
   const int bodyH = dsn_line_height(DSN_FONT_BODY);
-  const int cardW = std::min(w - kMarginX * 2, 400);
-  const int innerW = cardW - 36;
+  constexpr int kBorder = 4;
+  constexpr int kShadow = 8;
+  const int cardW = std::min(w - kMarginX * 2 - kShadow, 400);
+  const int innerW = cardW - kBorder * 2 - 32;
   const int lineStep = bodyH + 4;
 
   // Wrap message lines (preserving blank-line paragraph breaks).
@@ -1308,16 +1292,17 @@ bool StoryPlayer::runConfirmDialog(const dsn_device_info& dev, const char* title
   for (const auto& ml : msgLines) {
     msgH += ml.empty() ? (bodyH / 2) : lineStep;
   }
-  const int btnH = std::max(48, bodyH + 20);
-  const int cardH = std::min(h - 32, 20 + bodyH + 14 + msgH + 22 + btnH + 20);
-  const int cardX = (w - cardW) / 2;
-  const int cardY = std::max(16, (h - cardH) / 2);
+  const int hdrH = bodyH + 24;
+  const int btnH = std::max(50, bodyH + 20);
+  const int cardH = std::min(h - 32 - kShadow, hdrH + 18 + msgH + 22 + btnH + 20 + kBorder);
+  const int cardX = (w - cardW - kShadow) / 2;
+  const int cardY = std::max(16, (h - cardH - kShadow) / 2);
 
   const int btnGap = 12;
   const int btnW = (innerW - btnGap) / 2;
-  const int btnY = cardY + cardH - 20 - btnH;
-  const RectHit cancelRect = {cardX + 18, btnY, btnW, btnH};
-  const RectHit confirmRect = {cardX + 18 + btnW + btnGap, btnY, btnW, btnH};
+  const int btnY = cardY + cardH - kBorder - 16 - btnH;
+  const RectHit cancelRect = {cardX + kBorder + 16, btnY, btnW, btnH};
+  const RectHit confirmRect = {cardX + kBorder + 16 + btnW + btnGap, btnY, btnW, btnH};
 
   int sel = 0;  // Default to Cancel (safe)
 
@@ -1326,31 +1311,33 @@ bool StoryPlayer::runConfirmDialog(const dsn_device_info& dev, const char* title
     dsn_back_button(0, 0, 0, 0);
     dsn_clear();
 
-    dsn_stroke(cardX, cardY, cardW, cardH, DSN_BLACK, 2, 12, DSN_CORNERS_ALL);
-    drawTextClamped(cardX + 18, cardY + 16, innerW, bodyH, title ? title : "Confirm",
-                    DSN_FONT_BODY, DSN_ALIGN_CENTER, DSN_TEXT_BOLD);
-    dsn_line(cardX + 18, cardY + 16 + bodyH + 6, cardX + cardW - 18, cardY + 16 + bodyH + 6,
-             1, DSN_BLACK);
+    // Original eenk neubrutalist modal: sharp border, hard offset shadow, solid black header band.
+    neu::drawBox(cardX, cardY, cardW, cardH, kBorder, kShadow);
+    dsn_fill(cardX, cardY, cardW, hdrH, DSN_BLACK);
+    drawTextClamped(cardX + 16, cardY, cardW - 32, hdrH, title ? title : "Confirm",
+                    DSN_FONT_BODY, DSN_ALIGN_CENTER, DSN_TEXT_BOLD | DSN_TEXT_INVERTED);
 
-    int ty = cardY + 16 + bodyH + 16;
+    int ty = cardY + hdrH + 18;
     for (const auto& ml : msgLines) {
       if (ty + bodyH > btnY - 8) break;
       if (ml.empty()) {
         ty += bodyH / 2;
       } else {
-        drawTextClamped(cardX + 18, ty, innerW, bodyH, ml, DSN_FONT_BODY, DSN_ALIGN_CENTER, 0);
+        drawTextClamped(cardX + kBorder + 16, ty, innerW, bodyH, ml,
+                        DSN_FONT_BODY, DSN_ALIGN_CENTER, 0);
         ty += lineStep;
       }
     }
 
     auto drawBtn = [&](const RectHit& r, const char* label, bool isSel) {
       if (isSel) {
-        dsn_fill_round(r.x, r.y, r.w, r.h, DSN_BLACK, 8, DSN_CORNERS_ALL);
+        dsn_fill(r.x, r.y, r.w, r.h, DSN_BLACK);
       } else {
-        dsn_stroke(r.x, r.y, r.w, r.h, DSN_BLACK, 1, 8, DSN_CORNERS_ALL);
+        neu::drawBox(r.x, r.y, r.w, r.h, /*borderW=*/2, /*shadowOff=*/0);
       }
       drawTextClamped(r.x + 8, r.y, r.w - 16, r.h, label,
-                      DSN_FONT_BODY, DSN_ALIGN_CENTER, isSel ? DSN_TEXT_INVERTED : 0);
+                      DSN_FONT_BODY, DSN_ALIGN_CENTER,
+                      DSN_TEXT_BOLD | (isSel ? DSN_TEXT_INVERTED : 0));
     };
 
     drawBtn(cancelRect, "Cancel", sel == 0);
@@ -1398,26 +1385,27 @@ bool StoryPlayer::runChapterPicker(const dsn_device_info& dev) {
   const int bodyH = dsn_line_height(DSN_FONT_BODY);
   const int smallH = dsn_line_height(DSN_FONT_SMALL);
   const int barH = bodyH + 16;
-  const int rowH = std::max(52, bodyH + 22);
-  const int rowGap = 10;
-  const int listTop = 8 + barH + 20;
-  const int listBottom = static_cast<int>(dev.height) - static_cast<int>(dev.hint_height) - 24;
-  const int rowsPerPage = std::max(1, (listBottom - listTop + rowGap) / (rowH + rowGap));
+  constexpr int kBorder = 4;
+  constexpr int kShadow = 8;
+  const int cardX = kMarginX;
+  const int cardW = w - kMarginX * 2 - kShadow;
+  const int rowH = std::max(56, bodyH + 24);
+  const int listTop = 8 + barH + 22;
+  const int listBottom = static_cast<int>(dev.height) - static_cast<int>(dev.hint_height) - 24 - kShadow;
+  const int maxInnerH = std::max(rowH, listBottom - listTop - kBorder * 2);
+  const int rowsPerPage = std::max(1, maxInnerH / rowH);
   const int totalPages = (static_cast<int>(items.size()) + rowsPerPage - 1) / rowsPerPage;
 
   auto drawPicker = [&]() {
     const int pageIdx = sel / rowsPerPage;
     const int pageStart = pageIdx * rowsPerPage;
     const int pageEnd = std::min(static_cast<int>(items.size()), pageStart + rowsPerPage);
+    const int visibleCount = pageEnd - pageStart;
+    const int cardH = visibleCount * rowH + kBorder * 2;
 
     dsn_set_clip(0, 0, -1, -1);
     dsn_clear();
-    const int arrowMidY = 8 + barH / 2;
-    dsn_line(kMarginX, arrowMidY, kMarginX + 12, arrowMidY - 9, 3, DSN_BLACK);
-    dsn_line(kMarginX, arrowMidY, kMarginX + 12, arrowMidY + 9, 3, DSN_BLACK);
-    dsn_line(kMarginX + 2, arrowMidY, kMarginX + 20, arrowMidY, 3, DSN_BLACK);
-    dsn_back_button(0, 0, kMarginX + 44, 8 + barH);
-
+    neu::drawBackArrow(kMarginX, 8, barH);
     drawTextClamped(kMarginX + 32, 8, w - kMarginX * 2 - 96, barH, "Rewind to...",
                     DSN_FONT_BODY, DSN_ALIGN_LEFT, DSN_TEXT_BOLD);
     if (totalPages > 1) {
@@ -1429,24 +1417,29 @@ bool StoryPlayer::runChapterPicker(const dsn_device_info& dev) {
     dsn_line(kMarginX, 8 + barH, w - kMarginX, 8 + barH, 1, DSN_BLACK);
 
     if (pageIdx > 0) {
-      drawUpTriangle(w / 2, 8 + barH + 7);
+      neu::drawUpTriangle(w / 2, 8 + barH + 7);
     }
 
+    // Sharp neubrutalist chapter list card (matches test_rewind_to_submenu.bmp).
+    neu::drawBox(cardX, listTop, cardW, cardH, kBorder, kShadow);
+
+    const int innerX = cardX + kBorder;
+    const int innerW = cardW - kBorder * 2;
     for (int i = pageStart; i < pageEnd; ++i) {
-      const int y = listTop + (i - pageStart) * (rowH + rowGap);
+      const int y = listTop + kBorder + (i - pageStart) * rowH;
       const bool isSel = (i == sel);
       if (isSel) {
-        dsn_fill_round(kMarginX, y, w - kMarginX * 2, rowH, DSN_BLACK, 8, DSN_CORNERS_ALL);
-      } else {
-        dsn_stroke(kMarginX, y, w - kMarginX * 2, rowH, DSN_BLACK, 1, 8, DSN_CORNERS_ALL);
+        dsn_fill(innerX, y, innerW, rowH, DSN_BLACK);
+        neu::drawRightTriangle(innerX + 12, y + rowH / 2, DSN_WHITE);
       }
-      drawTextClamped(kMarginX + 16, y, w - kMarginX * 2 - 32, rowH,
+      drawTextClamped(innerX + 32, y, innerW - 44, rowH,
                       items[static_cast<size_t>(i)].second,
-                      DSN_FONT_BODY, DSN_ALIGN_LEFT, isSel ? DSN_TEXT_INVERTED : 0);
+                      DSN_FONT_BODY, DSN_ALIGN_LEFT,
+                      isSel ? (DSN_TEXT_BOLD | DSN_TEXT_INVERTED) : 0);
     }
 
     if (pageIdx + 1 < totalPages) {
-      drawDownTriangle(w / 2, listBottom + 7);
+      neu::drawDownTriangle(w / 2, listTop + cardH + kShadow + 8);
     }
 
     static const char kHints[] = "Back\nRewind\nUp\nDown";
@@ -1484,19 +1477,20 @@ bool StoryPlayer::runChapterPicker(const dsn_device_info& dev) {
         const int pageIdx = sel / rowsPerPage;
         const int pageStart = pageIdx * rowsPerPage;
         const int pageEnd = std::min(static_cast<int>(items.size()), pageStart + rowsPerPage);
+        const int cardH = (pageEnd - pageStart) * rowH + kBorder * 2;
         if (pageIdx > 0 && ty >= 8 + barH && ty < listTop) {
           sel = (pageIdx - 1) * rowsPerPage;
           drawPicker();
           continue;
         }
-        if (pageIdx + 1 < totalPages && ty >= listBottom) {
+        if (pageIdx + 1 < totalPages && ty >= listTop + cardH) {
           sel = (pageIdx + 1) * rowsPerPage;
           drawPicker();
           continue;
         }
         pick = -1;
         for (int i = pageStart; i < pageEnd; ++i) {
-          const int y = listTop + (i - pageStart) * (rowH + rowGap);
+          const int y = listTop + kBorder + (i - pageStart) * rowH;
           if (ty >= y && ty < y + rowH) {
             pick = i;
             break;
@@ -1552,32 +1546,37 @@ bool StoryPlayer::runStoryMenu(const dsn_device_info& dev) {
   const int w = dev.width;
   const int bodyH = dsn_line_height(DSN_FONT_BODY);
   const int barH = bodyH + 16;
-  const int rowH = std::max(52, bodyH + 22);
+  constexpr int kBorder = 4;
+  constexpr int kShadow = 8;
+  const int cardX = kMarginX;
+  const int cardW = w - kMarginX * 2 - kShadow;
+  const int rowH = std::max(56, bodyH + 24);
+  const int cardY = 8 + barH + 22;
+  const int cardH = static_cast<int>(options.size()) * rowH + kBorder * 2;
 
   auto drawMenu = [&]() {
     dsn_set_clip(0, 0, -1, -1);
     dsn_clear();
-    const int arrowMidY = 8 + barH / 2;
-    dsn_line(kMarginX, arrowMidY, kMarginX + 12, arrowMidY - 9, 3, DSN_BLACK);
-    dsn_line(kMarginX, arrowMidY, kMarginX + 12, arrowMidY + 9, 3, DSN_BLACK);
-    dsn_line(kMarginX + 2, arrowMidY, kMarginX + 20, arrowMidY, 3, DSN_BLACK);
-    dsn_back_button(0, 0, kMarginX + 44, 8 + barH);
-
+    neu::drawBackArrow(kMarginX, 8, barH);
     drawTextClamped(kMarginX + 32, 8, w - kMarginX * 2 - 32, barH, "Story Menu",
                     DSN_FONT_BODY, DSN_ALIGN_LEFT, DSN_TEXT_BOLD);
     dsn_line(kMarginX, 8 + barH, w - kMarginX, 8 + barH, 1, DSN_BLACK);
 
-    const int topY = 8 + barH + 16;
+    // Sharp neubrutalist menu box (matches test_story_menu_full.bmp).
+    neu::drawBox(cardX, cardY, cardW, cardH, kBorder, kShadow);
+
+    const int innerX = cardX + kBorder;
+    const int innerW = cardW - kBorder * 2;
     for (size_t i = 0; i < options.size(); ++i) {
-      const int y = topY + static_cast<int>(i) * (rowH + 10);
+      const int y = cardY + kBorder + static_cast<int>(i) * rowH;
       const bool isSel = (static_cast<int>(i) == sel);
       if (isSel) {
-        dsn_fill_round(kMarginX, y, w - kMarginX * 2, rowH, DSN_BLACK, 8, DSN_CORNERS_ALL);
-      } else {
-        dsn_stroke(kMarginX, y, w - kMarginX * 2, rowH, DSN_BLACK, 1, 8, DSN_CORNERS_ALL);
+        dsn_fill(innerX, y, innerW, rowH, DSN_BLACK);
+        neu::drawRightTriangle(innerX + 12, y + rowH / 2, DSN_WHITE);
       }
-      drawTextClamped(kMarginX + 16, y, w - kMarginX * 2 - 32, rowH, options[i],
-                      DSN_FONT_BODY, DSN_ALIGN_LEFT, isSel ? DSN_TEXT_INVERTED : 0);
+      drawTextClamped(innerX + 32, y, innerW - 44, rowH, options[i],
+                      DSN_FONT_BODY, DSN_ALIGN_LEFT,
+                      isSel ? (DSN_TEXT_BOLD | DSN_TEXT_INVERTED) : 0);
     }
 
     static const char kHints[] = "Resume\nSelect\nUp\nDown";
@@ -1600,10 +1599,9 @@ bool StoryPlayer::runStoryMenu(const dsn_device_info& dev) {
       int pick = sel;
       if (type == DSN_EV_TAP) {
         const int ty = static_cast<int>(DSN_EV_Y(ev));
-        const int topY = 8 + barH + 16;
         pick = -1;
         for (size_t i = 0; i < options.size(); ++i) {
-          const int y = topY + static_cast<int>(i) * (rowH + 10);
+          const int y = cardY + kBorder + static_cast<int>(i) * rowH;
           if (ty >= y && ty < y + rowH) {
             pick = static_cast<int>(i);
             break;

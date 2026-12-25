@@ -13,6 +13,7 @@
 
 #include "EpdFontBlitter.h"
 #include "MediaRenderer.h"
+#include "NeuUi.h"
 
 extern "C" {
 #include "dessen.h"
@@ -96,10 +97,10 @@ class StoryPlayer {
   // while never evicting current-turn lines.
   static constexpr size_t kHistoryTargetLines = 140;
   static constexpr size_t kHistoryAbsoluteMaxParagraphs = 120;
-  static constexpr int kMarginX = 24;
+  static constexpr int kMarginX = neu::kGutter;
   static constexpr int kChoicePadY = 10;
-  static constexpr int kChoicePadX = 14;
-  static constexpr int kChoiceGap = 10;
+  static constexpr int kChoiceIndicatorW = 24;
+  static constexpr int kChoiceGap = 6;
 
   std::string _storyPath;
   std::string _storyDir;
