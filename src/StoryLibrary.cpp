@@ -2,6 +2,7 @@
 #include "DessenFs.h"
 #include "NeuUi.h"
 #include "PerfLog.h"
+#include "SettingsModal.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -326,9 +327,9 @@ void StoryLibrary::draw(const dsn_device_info& dev, int selected, int pageOffset
   dsn_clear();
 
   // Top bar (dessen screen standard): back arrow (exit to launcher on touch),
-  // bold title, story count / page counter on the right, solid black rule.
+  // bold title, story/page counter, Settings menu icon (≡), solid black rule.
   neu::drawBackArrow(neu::kGutter, 8, barH);
-  drawTextClamped(neu::kGutter + 32, 8, w - neu::kGutter * 2 - 140, barH, "eenk",
+  drawTextClamped(neu::kGutter + 32, 8, w - neu::kGutter * 2 - 176, barH, "eenk",
                   DSN_FONT_BODY, DSN_ALIGN_LEFT, DSN_TEXT_BOLD);
 
   const int perPage = rowsPerPage(dev);
@@ -344,8 +345,10 @@ void StoryLibrary::draw(const dsn_device_info& dev, int selected, int pageOffset
     std::snprintf(rightBuf, sizeof(rightBuf), "%u %s", static_cast<unsigned>(_entries.size()),
                   _entries.size() == 1 ? "story" : "stories");
   }
-  drawTextClamped(w - neu::kGutter - 120, 8, 120, barH, rightBuf,
+  const int menuIconX = w - neu::kGutter - 22;
+  drawTextClamped(menuIconX - 118, 8, 104, barH, rightBuf,
                   DSN_FONT_SMALL, DSN_ALIGN_RIGHT, 0);
+  neu::drawMenuIcon(menuIconX, 8, barH);
   dsn_line(neu::kGutter, 8 + barH, w - neu::kGutter, 8 + barH, 1, DSN_BLACK);
 
   const int contentTop = 8 + barH + 16;
@@ -438,7 +441,7 @@ void StoryLibrary::draw(const dsn_device_info& dev, int selected, int pageOffset
   dsn_refresh();
 }
 
-int StoryLibrary::run(const dsn_device_info& dev, int initialSelection) {
+int StoryLibrary::run(const dsn_device_info& dev, AppSettings& settings, int initialSelection) {
   scan();
 
   int selected = initialSelection;
@@ -456,9 +459,31 @@ int StoryLibrary::run(const dsn_device_info& dev, int initialSelection) {
   for (;;) {
     const unsigned ev = dsn_wait_event();
     const unsigned type = DSN_EV_TYPE(ev);
+    const bool held = (ev & DSN_EV_HELD) != 0;
 
     if (type == DSN_EV_BACK) {
       return -1;
+    }
+
+    // Long-press Confirm or tapping top-right ≡ opens the centered halftoned Settings modal.
+    if (type == DSN_EV_CONFIRM && held) {
+      neu::ModalBounds bounds{};
+      runSettingsModal(dev, settings, bounds);
+      draw(dev, selected, pageOffset);
+      continue;
+    }
+
+    if (type == DSN_EV_TAP) {
+      const int tx = static_cast<int>(DSN_EV_X(ev));
+      const int ty = static_cast<int>(DSN_EV_Y(ev));
+      const int bodyH = dsn_line_height(DSN_FONT_BODY);
+      const int barH = bodyH + 16;
+      if (ty < 8 + barH + 8 && tx >= static_cast<int>(dev.width) - neu::kGutter - 52) {
+        neu::ModalBounds bounds{};
+        runSettingsModal(dev, settings, bounds);
+        draw(dev, selected, pageOffset);
+        continue;
+      }
     }
 
     if (_entries.empty()) continue;

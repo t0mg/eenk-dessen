@@ -5,6 +5,8 @@
 
 #include <eenk/EenkMeta.h>
 
+#include "AppSettings.h"
+
 extern "C" {
 #include "dessen.h"
 }
@@ -34,7 +36,7 @@ class StoryLibrary {
 
   // Show the library UI and block until the user selects a story (returns its
   // index in entries()) or backs out to exit the app (returns -1).
-  int run(const dsn_device_info& dev, int initialSelection = 0);
+  int run(const dsn_device_info& dev, AppSettings& settings, int initialSelection = 0);
 
  private:
   void draw(const dsn_device_info& dev, int selected, int pageOffset,

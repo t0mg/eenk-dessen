@@ -161,10 +161,11 @@ $(OUT)/eenk-device.elf: $(OBJS) src/runtime/app.ld
 
 device: $(OUT)/eenk-device.elf
 	python3 tools/verify_isa.py $(OBJDUMP) $(OUT)/eenk-device.elf
-	@mkdir -p $(OUT)/sd/plugins/eenk
+	@mkdir -p $(OUT)/sd/plugins/eenk/fonts
 	$(OBJCOPY) -O binary $(OUT)/eenk-device.elf $(OUT)/sd/plugins/eenk/app.bin
 	cp manifest.json $(OUT)/sd/plugins/eenk/manifest.json
-	@ls -lh $(OUT)/sd/plugins/eenk/app.bin
+	@if [ -d assets/fonts ]; then cp assets/fonts/*.epdfont $(OUT)/sd/plugins/eenk/fonts/; fi
+	@ls -lh $(OUT)/sd/plugins/eenk/app.bin $(OUT)/sd/plugins/eenk/fonts/
 	@echo "Staged 4 MiB PSRAM plugin at $(OUT)/sd/plugins/eenk/"
 
 test: $(OUT)/eenk.bin verify-isa runner

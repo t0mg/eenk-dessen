@@ -8,6 +8,8 @@
 
 #include <eenk/EenkMarkup.h>
 
+#include "AppSettings.h"
+
 namespace eenk_dsn {
 
 // A single loaded .epdfont face whose glyph bitmaps have been pre-unpacked
@@ -75,11 +77,17 @@ class EpdFontFace {
 class EpdFontFamilyBlitter {
  public:
   // Resolve and load a font family following eenk's priority chain:
-  //   1. <storyDir>/<fontStem>.epdfont (+ -bold, -italic, -bolditalic)
-  //   2. /fonts/<fontStem>.epdfont
-  //   3. <appDir>/default.epdfont (optional bundled fallback)
+  //   - When `customFonts` is true:
+  //       * built-in "sans" / "sans-medium" / "sans-small" -> native system font (returns false)
+  //       * built-in "serif" / "serif-medium" / "serif-small" -> <storyDir> -> /fonts/ -> <appDir>/fonts/
+  //       * custom stem -> <storyDir>/<stem> -> /fonts/<stem> -> <appDir>/fonts/<stem>
+  //   - Fallback (no story font, or `customFonts` is false):
+  //       * DefaultFont::Serif -> /fonts/serif -> <appDir>/fonts/serif
+  //       * DefaultFont::Sans  -> <appDir>/default.epdfont (if present) else native font
   // Returns true if at least a Regular face was loaded.
-  bool loadFamily(const char* storyDir, const char* fontStem, uint8_t twoBitThreshold = 2);
+  bool loadFamily(const char* storyDir, const char* fontStem,
+                  bool customFonts = true, DefaultFont defaultFont = DefaultFont::Sans,
+                  uint8_t twoBitThreshold = 2);
   void unload();
 
   bool isLoaded() const { return _faces[0].isLoaded(); }

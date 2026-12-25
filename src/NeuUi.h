@@ -1,6 +1,10 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
 
 extern "C" {
 #include "dessen.h"
@@ -12,6 +16,8 @@ namespace neu {
 // Single consistent horizontal gutter used across Library, Reader, and Menus
 // (matches native eenk's 16px default margin while keeping dessen's one-gutter rule).
 static constexpr int kGutter = 16;
+static constexpr int kModalBorder = 4;
+static constexpr int kModalShadow = 8;
 
 // Crisp sharp-cornered neubrutalist frame: optional hard-offset solid black
 // drop shadow, clean white interior, and pixel-exact border fills (using
@@ -32,12 +38,25 @@ inline void drawBox(int x, int y, int w, int h, int borderW = 3, int shadowOff =
 }
 
 // Standard dessen 3-stroke 3px back arrow registered with dsn_back_button().
-inline void drawBackArrow(int barX, int barY, int barH) {
+inline void drawBackArrow(int barX, int barY, int barH, int color = DSN_BLACK,
+                          bool registerFullCorner = true) {
   const int midY = barY + barH / 2;
-  dsn_line(barX, midY, barX + 12, midY - 9, 3, DSN_BLACK);
-  dsn_line(barX, midY, barX + 12, midY + 9, 3, DSN_BLACK);
-  dsn_line(barX + 2, midY, barX + 20, midY, 3, DSN_BLACK);
-  dsn_back_button(0, 0, barX + 44, barY + barH);
+  dsn_line(barX, midY, barX + 12, midY - 9, 3, color);
+  dsn_line(barX, midY, barX + 12, midY + 9, 3, color);
+  dsn_line(barX + 2, midY, barX + 20, midY, 3, color);
+  if (registerFullCorner) {
+    dsn_back_button(0, 0, barX + 44, barY + barH);
+  } else {
+    dsn_back_button(std::max(0, barX - 14), std::max(0, barY), 56, barH);
+  }
+}
+
+// Crisp 3-bar hamburger menu icon (matches StoryPlayer's top bar).
+inline void drawMenuIcon(int x, int barY, int barH, int color = DSN_BLACK) {
+  const int midY = barY + barH / 2;
+  dsn_fill(x, midY - 8, 22, 3, color);
+  dsn_fill(x, midY - 1, 22, 3, color);
+  dsn_fill(x, midY + 6, 22, 3, color);
 }
 
 // 14x7 filled downward / upward triangles (matches eenk's GfxRenderer::drawDownTriangleIcon).
@@ -112,6 +131,135 @@ inline void drawRightTriangle(int x, int centerY, int color = DSN_WHITE) {
 inline void drawSaveIcon(int x, int y, int color = DSN_BLACK) {
   dsn_bitmap(x, y, 14, 14, kSaveIcon14x14, sizeof(kSaveIcon14x14),
              14, 14, DSN_BITMAP_BW, DSN_BITMAP_CENTER, color, 0);
+}
+
+// 50% white 2x2 halftone washout over the live framebuffer (matches eenk's
+// GfxRenderer::fillHalftoneRect(..., false) and works identically on both
+// desktop DisplayTarget and CrossPoint GfxRendererTarget via DSN_WHITE bitmap).
+inline void drawHalftoneBackdrop(int w, int h) {
+  if (w <= 0 || h <= 0) return;
+  constexpr int kStripH = 32;  // Multiple of 4 so pattern aligns seamlessly across strips
+  const int stride = (w + 7) / 8;
+  std::vector<uint8_t> strip(static_cast<size_t>(stride) * kStripH);
+  for (int r = 0; r < kStripH; ++r) {
+    const uint8_t pat = ((r % 4) < 2) ? 0xCCu : 0x33u;
+    std::memset(strip.data() + r * stride, pat, static_cast<size_t>(stride));
+  }
+  for (int y = 0; y < h; y += kStripH) {
+    const int sh = std::min(kStripH, h - y);
+    dsn_bitmap(0, y, w, sh, strip.data(), sh * stride, w, sh,
+               DSN_BITMAP_BW, DSN_BITMAP_CENTER, DSN_WHITE, 0);
+  }
+}
+
+// Shared monotone modal state passed across nested submenus (Story Menu ->
+// Rewind to... / Settings / Confirm). Once expanded by a taller submenu, the
+// modal never shrinks back while open, preventing stale edges on the halftoned
+// background without ever needing to redraw the backdrop.
+struct ModalBounds {
+  int minW = 0;
+  int minH = 0;
+  bool halftoneDrawn = false;
+};
+
+struct ModalRect {
+  int x = 0;
+  int y = 0;
+  int w = 0;
+  int h = 0;
+  int hdrH = 0;
+  int innerX = 0;
+  int innerY = 0;
+  int innerW = 0;
+
+  bool contains(int px, int py) const {
+    return px >= x && px < x + w && py >= y && py < y + h;
+  }
+};
+
+inline void ensureHalftoneBackdrop(ModalBounds& bounds, int w, int h) {
+  if (!bounds.halftoneDrawn) {
+    dsn_set_clip(0, 0, -1, -1);
+    drawHalftoneBackdrop(w, h);
+    bounds.halftoneDrawn = true;
+  }
+}
+
+inline int roundUpEven(int v) {
+  return (v & 1) ? (v + 1) : v;
+}
+
+inline std::string asciiUpper(const char* s) {
+  std::string out;
+  if (!s) return out;
+  while (*s) {
+    char c = *s++;
+    if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
+    out.push_back(c);
+  }
+  return out;
+}
+
+// Draw a centered neubrutalist modal frame with a solid black header band,
+// white uppercase title, left-side white back arrow (visible way out), and
+// optional right-aligned header badge (e.g. "1 / 2"). Grows `bounds`
+// monotonically so nested submenus never shrink back over the halftone.
+inline ModalRect drawCenteredModalFrame(const dsn_device_info& dev, int baseW, int contentH,
+                                        ModalBounds& bounds, const char* title,
+                                        const char* rightBadge = nullptr) {
+  const int w = dev.width;
+  const int availH = dev.height - static_cast<int>(dev.hint_height);
+  const int bodyH = dsn_line_height(DSN_FONT_BODY);
+  const int smallH = dsn_line_height(DSN_FONT_SMALL);
+  const int hdrH = bodyH + 24;
+
+  ensureHalftoneBackdrop(bounds, dev.width, dev.height);
+
+  const int maxW = std::max(200, (w - kGutter * 2 - kModalShadow) & ~1);
+  const int maxH = std::max(hdrH + 64, (availH - 24 - kModalShadow) & ~1);
+
+  int dlgW = roundUpEven(std::max(baseW, bounds.minW));
+  if (dlgW > maxW) dlgW = maxW;
+  // +2px below black header bar keeps row 0 visually separated when selected.
+  constexpr int kHeaderGap = 2;
+  int dlgH = roundUpEven(std::max(hdrH + kHeaderGap + contentH + kModalBorder, bounds.minH));
+  if (dlgH > maxH) dlgH = maxH;
+
+  bounds.minW = std::max(bounds.minW, dlgW);
+  bounds.minH = std::max(bounds.minH, dlgH);
+
+  ModalRect r;
+  r.w = dlgW;
+  r.h = dlgH;
+  r.x = (w - dlgW - kModalShadow) / 2;
+  r.y = std::max(8, (availH - dlgH - kModalShadow) / 2);
+  r.hdrH = hdrH;
+  r.innerX = r.x + kModalBorder;
+  r.innerY = r.y + hdrH + kHeaderGap;
+  r.innerW = r.w - kModalBorder * 2;
+
+  dsn_set_clip(0, 0, -1, -1);
+  drawBox(r.x, r.y, r.w, r.h, kModalBorder, kModalShadow);
+  dsn_fill(r.x, r.y, r.w, hdrH, DSN_BLACK);
+
+  // White back arrow inside the black header bar (dessen visible way out).
+  drawBackArrow(r.x + 14, r.y, hdrH, DSN_WHITE, /*registerFullCorner=*/false);
+
+  const std::string upper = asciiUpper(title ? title : "");
+  const int titleInset = (rightBadge && rightBadge[0]) ? 58 : 44;
+  if (!upper.empty() && r.w > titleInset * 2) {
+    dsn_text_box(r.x + titleInset, r.y, r.w - titleInset * 2, hdrH,
+                 upper.c_str(), static_cast<int>(upper.size()),
+                 DSN_FONT_BODY, DSN_ALIGN_CENTER, 1, DSN_TEXT_BOLD | DSN_TEXT_INVERTED);
+  }
+
+  if (rightBadge && rightBadge[0]) {
+    const int badgeLen = static_cast<int>(std::strlen(rightBadge));
+    dsn_text_box(r.x + r.w - 60, r.y + (hdrH - smallH) / 2, 48, smallH,
+                 rightBadge, badgeLen, DSN_FONT_SMALL, DSN_ALIGN_RIGHT, 1, DSN_TEXT_INVERTED);
+  }
+
+  return r;
 }
 
 }  // namespace neu

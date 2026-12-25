@@ -11,6 +11,7 @@
 #include <eenk/EenkSave.h>
 #include <eenk/EenkStory.h>
 
+#include "AppSettings.h"
 #include "EpdFontBlitter.h"
 #include "MediaRenderer.h"
 #include "NeuUi.h"
@@ -27,7 +28,8 @@ class StoryPlayer {
  public:
   // Run the player for `storyBinPath` until the user navigates back to the
   // library (returns true) or encounters a fatal load error (returns false).
-  bool run(const dsn_device_info& dev, const std::string& storyBinPath, bool isResume = false);
+  bool run(const dsn_device_info& dev, const std::string& storyBinPath,
+           AppSettings& settings, bool isResume = false);
 
  private:
   struct VisualLine {
@@ -50,6 +52,7 @@ class StoryPlayer {
   void showLoadingScreen(const dsn_device_info& dev, const std::string& storyBinPath,
                          bool isResume);
   bool loadStory(const std::string& storyBinPath);
+  void loadStoryFont();
   void startFresh();
   size_t applyTurn(bool markPreviousOld, const std::string* skipCheckpointTitle = nullptr);
   void saveProgress();
@@ -70,9 +73,10 @@ class StoryPlayer {
                       std::vector<std::vector<eenk::StyledRun>>& outLines) const;
 
   bool runStoryMenu(const dsn_device_info& dev);
-  bool runChapterPicker(const dsn_device_info& dev);
+  bool runChapterPicker(const dsn_device_info& dev, neu::ModalBounds& bounds);
   bool runConfirmDialog(const dsn_device_info& dev, const char* title,
-                        const std::string& message, const char* confirmLabel) const;
+                        const std::string& message, const char* confirmLabel,
+                        neu::ModalBounds& bounds) const;
 
   void pageForward(const dsn_device_info& dev);
   void pageBackward(const dsn_device_info& dev);
@@ -102,6 +106,7 @@ class StoryPlayer {
   static constexpr int kChoiceIndicatorW = 24;
   static constexpr int kChoiceGap = 6;
 
+  AppSettings* _settings = nullptr;
   std::string _storyPath;
   std::string _storyDir;
   std::vector<uint8_t> _storyBytes;

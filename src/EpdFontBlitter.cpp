@@ -36,8 +36,18 @@ inline uint32_t readU32LE(const uint8_t* p) {
 bool tryLoadVariant(EpdFontFace& face, const std::string& basePath, const char* suffix,
                     uint8_t threshold) {
   std::string p = basePath + suffix + ".epdfont";
-  if (!fileExists(p.c_str())) return false;
   return face.load(p.c_str(), threshold);
+}
+
+std::string asciiLower(const char* s) {
+  std::string out;
+  if (!s) return out;
+  while (*s) {
+    char c = *s++;
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+    out.push_back(c);
+  }
+  return out;
 }
 
 }  // namespace
@@ -227,17 +237,56 @@ const EpdFontFace::Glyph* EpdFontFace::findGlyph(uint32_t cp) const {
 }
 
 bool EpdFontFamilyBlitter::loadFamily(const char* storyDir, const char* fontStem,
+                                      bool customFonts, DefaultFont defaultFont,
                                       uint8_t twoBitThreshold) {
   unload();
 
+  const std::string appFontsDir = appDir() + "/fonts/";
   std::vector<std::string> candidateBases;
-  if (fontStem && fontStem[0]) {
-    if (storyDir && storyDir[0]) {
-      candidateBases.push_back(std::string(storyDir) + "/" + fontStem);
+  std::string variantFallbackStem;
+
+  if (customFonts && fontStem && fontStem[0]) {
+    const std::string lower = asciiLower(fontStem);
+    if (lower == "sans" || lower == "sans-medium" || lower == "sans-small") {
+      // Built-in eenk sans token -> use CrossPoint's native system sans font.
+      return false;
     }
-    candidateBases.push_back(std::string("/fonts/") + fontStem);
+
+    if (lower == "serif" || lower == "serif-medium") {
+      if (storyDir && storyDir[0]) {
+        candidateBases.push_back(std::string(storyDir) + "/" + fontStem);
+      }
+      candidateBases.push_back("/fonts/serif");
+      candidateBases.push_back(appFontsDir + "serif");
+      variantFallbackStem = "serif";
+    } else if (lower == "serif-small") {
+      if (storyDir && storyDir[0]) {
+        candidateBases.push_back(std::string(storyDir) + "/" + fontStem);
+      }
+      candidateBases.push_back("/fonts/serif-small");
+      candidateBases.push_back(appFontsDir + "serif-small");
+      candidateBases.push_back("/fonts/serif");
+      candidateBases.push_back(appFontsDir + "serif");
+      variantFallbackStem = "serif-small";
+    } else {
+      if (storyDir && storyDir[0]) {
+        candidateBases.push_back(std::string(storyDir) + "/" + fontStem);
+      }
+      candidateBases.push_back(std::string("/fonts/") + fontStem);
+      candidateBases.push_back(appFontsDir + fontStem);
+      variantFallbackStem = fontStem;
+    }
   }
-  candidateBases.push_back(appDir() + "/default");
+
+  // Fallback when story has no font hint, customFonts is disabled, or the custom
+  // font could not be located on SD.
+  if (defaultFont == DefaultFont::Serif) {
+    candidateBases.push_back("/fonts/serif");
+    candidateBases.push_back(appFontsDir + "serif");
+    if (variantFallbackStem.empty()) variantFallbackStem = "serif";
+  } else {
+    candidateBases.push_back(appDir() + "/default");
+  }
 
   std::string chosenBase;
   for (const auto& base : candidateBases) {
@@ -249,18 +298,31 @@ bool EpdFontFamilyBlitter::loadFamily(const char* storyDir, const char* fontStem
   if (chosenBase.empty()) return false;
 
   // Load optional style variants from the same base (or global /fonts/ fallback).
-  if (!tryLoadVariant(_faces[1], chosenBase, "-bold", twoBitThreshold) && fontStem && fontStem[0]) {
-    tryLoadVariant(_faces[1], std::string("/fonts/") + fontStem, "-bold", twoBitThreshold);
-  }
-  if (!tryLoadVariant(_faces[2], chosenBase, "-italic", twoBitThreshold) && fontStem && fontStem[0]) {
-    tryLoadVariant(_faces[2], std::string("/fonts/") + fontStem, "-italic", twoBitThreshold);
-  }
-  if (!tryLoadVariant(_faces[3], chosenBase, "-bolditalic", twoBitThreshold) && fontStem && fontStem[0]) {
-    tryLoadVariant(_faces[3], std::string("/fonts/") + fontStem, "-bolditalic", twoBitThreshold);
-  }
+  const std::string chosenDir = [&]() -> std::string {
+    const size_t sl = chosenBase.find_last_of('/');
+    return (sl == std::string::npos) ? std::string() : chosenBase.substr(0, sl + 1);
+  }();
+  const std::string chosenStem = [&]() -> std::string {
+    const size_t sl = chosenBase.find_last_of('/');
+    return (sl == std::string::npos) ? chosenBase : chosenBase.substr(sl + 1);
+  }();
 
-  const size_t slash = chosenBase.find_last_of('/');
-  _loadedName = (slash == std::string::npos) ? chosenBase : chosenBase.substr(slash + 1);
+  auto loadOptionalVariant = [&](EpdFontFace& face, const char* suffix) {
+    if (tryLoadVariant(face, chosenBase, suffix, twoBitThreshold)) return;
+    if (!variantFallbackStem.empty() && chosenDir != "/fonts/") {
+      if (tryLoadVariant(face, std::string("/fonts/") + variantFallbackStem, suffix, twoBitThreshold)) {
+        return;
+      }
+    }
+    if (chosenStem != variantFallbackStem && !variantFallbackStem.empty()) {
+      tryLoadVariant(face, appFontsDir + variantFallbackStem, suffix, twoBitThreshold);
+    }
+  };
+  loadOptionalVariant(_faces[1], "-bold");
+  loadOptionalVariant(_faces[2], "-italic");
+  loadOptionalVariant(_faces[3], "-bolditalic");
+
+  _loadedName = chosenStem;
 
   // Normalize fonts whose TTF OS/2 metrics bake large empty line-gap padding
   // above the glyphs (e.g. Quantico: advanceY=42, ascender=32 for 21px caps

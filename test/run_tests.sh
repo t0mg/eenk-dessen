@@ -38,7 +38,10 @@ elif [[ -d "$ROOT/deps/eenk/stories" ]]; then
 fi
 
 rm -rf "$STAGING"
-mkdir -p "$STAGING/stories"
+mkdir -p "$STAGING/stories" "$STAGING/app/fonts"
+if [[ -d "$ROOT/assets/fonts" ]]; then
+  cp "$ROOT/assets/fonts"/*.epdfont "$STAGING/app/fonts/" 2>/dev/null || true
+fi
 if [[ -n "$STORY_SRC" ]]; then
   for s in psyphon the_intercept love let_that_sink_in row_row_row; do
     if [[ -d "$STORY_SRC/$s" ]]; then
@@ -166,6 +169,39 @@ if [[ -f "$ROOT/test/fixtures/long_turn_demo/story.bin" ]]; then
     DESSEN_FS_ROOT="$LT_STG" "$RUNNER" "$APP")"
   echo "$out" | grep -q "FINAL LINE" || { echo "FAIL: did not reach final narrative line"; exit 1; }
   echo "$out" | grep -q "Start Adventure" || { echo "FAIL: choices did not reveal after reaching end of long turn"; exit 1; }
+  echo "  PASS"
+fi
+
+if [[ -f "$STAGING/stories/love/story.bin" ]]; then
+  # 9. Verify bundled Literata serif font (serif-small), halftoned centered Story Menu,
+  #    Settings modal persistence, and non-shrinking submenu geometry.
+  echo "[test 9] Bundled Literata serif + halftoned centered modals + Settings..."
+  SET_STG="$STAGING/set_test"
+  rm -rf "$SET_STG" && mkdir -p "$SET_STG/stories/love" "$SET_STG/app/fonts"
+  cp "$STAGING/stories/love"/* "$SET_STG/stories/love/"
+  cp "$ROOT/assets/fonts"/*.epdfont "$SET_STG/app/fonts/"
+
+  # Open Love (has font='serif-small') -> long-press Confirm (C) opens halftoned STORY MENU
+  # -> down to Settings (n) -> Confirm opens SETTINGS -> toggle Custom fonts Off (c)
+  # -> down to Default font (n) -> toggle Serif (c) -> Back to Story Menu (b) -> Back to story (b)
+  out="$(printf "cCnccncbb" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
+    DESSEN_TRACE=detail DESSEN_FS_ROOT="$SET_STG" "$RUNNER" "$APP")"
+  echo "$out" | grep -q "STORY MENU" || { echo "FAIL: missing centered STORY MENU title"; exit 1; }
+  echo "$out" | grep -q "SETTINGS" || { echo "FAIL: missing SETTINGS modal"; exit 1; }
+  echo "$out" | grep -q "Custom fonts" || { echo "FAIL: missing Custom fonts setting"; exit 1; }
+  echo "$out" | grep -q "Default font" || { echo "FAIL: missing Default font setting"; exit 1; }
+  # Halftone backdrop must be drawn exactly once per modal session (25 strips of 32px for 800px height)
+  ht_count="$(echo "$out" | grep -c "bitmap 0,.* 480x32 src 480x32 m0 c1" || true)"
+  if [[ "$ht_count" -ne 25 ]]; then
+    echo "FAIL: expected 25 halftone white backdrop strips (once per modal session), got $ht_count"
+    exit 1
+  fi
+  # Verify settings persisted to settings.ini and live font switch took effect
+  [[ -f "$SET_STG/app/settings.ini" ]] || { echo "FAIL: settings.ini not saved"; exit 1; }
+  grep -q "custom_fonts=0" "$SET_STG/app/settings.ini" || { echo "FAIL: custom_fonts=0 not persisted"; exit 1; }
+  grep -q "default_font=serif" "$SET_STG/app/settings.ini" || { echo "FAIL: default_font=serif not persisted"; exit 1; }
+  grep -q "font=serif-small" "$SET_STG/app/eenk.log" || { echo "FAIL: Love did not load bundled serif-small"; exit 1; }
+  grep -q "font=serif " "$SET_STG/app/eenk.log" || { echo "FAIL: toggling settings did not live-switch to serif"; exit 1; }
   echo "  PASS"
 fi
 

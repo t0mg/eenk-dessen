@@ -108,16 +108,41 @@ size_t fileSize(const char* path) {
 
 bool readWholeFile(const char* path, std::vector<uint8_t>& out, size_t maxBytes) {
   out.clear();
-  if (!path || !path[0]) return false;
+  if (!path || !path[0] || maxBytes == 0) return false;
   const int plen = static_cast<int>(std::strlen(path));
 
-  // Pre-size exact buffer so vector growth never temporarily doubles peak heap!
+  // Fast path: read up to 64 KB directly in a single SD syscall so fonts,
+  // saves, and small stories skip fileSize()'s ~16-probe EOF binary search.
+  constexpr size_t kChunk = 65536;
+  const size_t firstCap = std::min(kChunk, maxBytes);
+  out.resize(firstCap);
+  const int firstGot = trackedReadAt(path, plen, 0, out.data(), static_cast<int>(firstCap));
+  if (firstGot <= 0) {
+    out.clear();
+    return false;
+  }
+  if (static_cast<size_t>(firstGot) < firstCap) {
+    out.resize(static_cast<size_t>(firstGot));
+    return true;
+  }
+  if (firstCap == maxBytes) {
+    uint8_t extra = 0;
+    if (trackedReadAt(path, plen, static_cast<unsigned>(maxBytes), &extra, 1) > 0) {
+      out.clear();
+      return false;
+    }
+    return true;
+  }
+
+  // File is >= 64 KB: query exact size to pre-size once without doubling peak heap.
   const size_t sz = fileSize(path);
-  if (sz == 0 || sz > maxBytes) return false;
+  if (sz == 0 || sz > maxBytes) {
+    out.clear();
+    return false;
+  }
   out.resize(sz);
 
-  constexpr size_t kChunk = 65536;
-  size_t offset = 0;
+  size_t offset = static_cast<size_t>(firstGot);
   while (offset < sz) {
     size_t want = std::min(kChunk, sz - offset);
     int got = trackedReadAt(path, plen, static_cast<unsigned>(offset),

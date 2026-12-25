@@ -1,6 +1,7 @@
 #include "StoryPlayer.h"
 #include "DessenFs.h"
 #include "PerfLog.h"
+#include "SettingsModal.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -224,6 +225,14 @@ void StoryPlayer::showLoadingScreen(const dsn_device_info& dev, const std::strin
   dsn_refresh();
 }
 
+void StoryPlayer::loadStoryFont() {
+  char fontStem[16] = {};
+  _meta.getFontStem(fontStem, sizeof(fontStem));
+  const bool customFonts = _settings ? _settings->customFonts : true;
+  const DefaultFont defaultFont = _settings ? _settings->defaultFont : DefaultFont::Sans;
+  _font.loadFamily(_storyDir.c_str(), fontStem, customFonts, defaultFont, /*twoBitThreshold=*/2);
+}
+
 bool StoryPlayer::loadStory(const std::string& storyBinPath) {
   _storyPath = storyBinPath;
   _turnCount = 0;
@@ -253,11 +262,9 @@ bool StoryPlayer::loadStory(const std::string& storyBinPath) {
   const uint32_t dtInk = PerfLog::nowSec() - tInk0;
   _autoCheckpoint = _meta.hasAutoCheckpoint();
 
-  // Load custom .epdfont family (story folder -> /fonts/ -> <appDir>/default.epdfont).
+  // Load custom / serif .epdfont family according to user AppSettings.
   const uint32_t tFont0 = PerfLog::nowSec();
-  char fontStem[16] = {};
-  _meta.getFontStem(fontStem, sizeof(fontStem));
-  _font.loadFamily(_storyDir.c_str(), fontStem, /*twoBitThreshold=*/2);
+  loadStoryFont();
   const uint32_t dtFont = PerfLog::nowSec() - tFont0;
 
   // Load .media ENKM illustration sidecar if not already preloaded by showLoadingScreen.
@@ -1296,14 +1303,12 @@ bool StoryPlayer::restoreCheckpointByIndex(const dsn_device_info& dev, size_t cp
 }
 
 bool StoryPlayer::runConfirmDialog(const dsn_device_info& dev, const char* title,
-                                   const std::string& message, const char* confirmLabel) const {
+                                   const std::string& message, const char* confirmLabel,
+                                   neu::ModalBounds& bounds) const {
   const int w = dev.width;
-  const int h = dev.height - static_cast<int>(dev.hint_height);
   const int bodyH = dsn_line_height(DSN_FONT_BODY);
-  constexpr int kBorder = 4;
-  constexpr int kShadow = 8;
-  const int cardW = std::min(w - kMarginX * 2 - kShadow, 400);
-  const int innerW = cardW - kBorder * 2 - 32;
+  const int baseW = std::min(w - kMarginX * 2 - neu::kModalShadow, 400);
+  const int wrapW = std::max(baseW, bounds.minW) - neu::kModalBorder * 2 - 32;
   const int lineStep = bodyH + 4;
 
   // Wrap message lines (preserving blank-line paragraph breaks).
@@ -1317,7 +1322,7 @@ bool StoryPlayer::runConfirmDialog(const dsn_device_info& dev, const char* title
       msgLines.emplace_back();
     } else {
       std::vector<std::vector<eenk::StyledRun>> wrapped;
-      wrapNativeText(para, innerW, wrapped);
+      wrapNativeText(para, wrapW, wrapped);
       for (const auto& lr : wrapped) {
         std::string plain;
         for (const auto& r : lr) plain += r.text;
@@ -1332,38 +1337,32 @@ bool StoryPlayer::runConfirmDialog(const dsn_device_info& dev, const char* title
   for (const auto& ml : msgLines) {
     msgH += ml.empty() ? (bodyH / 2) : lineStep;
   }
-  const int hdrH = bodyH + 24;
   const int btnH = std::max(50, bodyH + 20);
-  const int cardH = std::min(h - 32 - kShadow, hdrH + 18 + msgH + 22 + btnH + 20 + kBorder);
-  const int cardX = (w - cardW - kShadow) / 2;
-  const int cardY = std::max(16, (h - cardH - kShadow) / 2);
-
-  const int btnGap = 12;
-  const int btnW = (innerW - btnGap) / 2;
-  const int btnY = cardY + cardH - kBorder - 16 - btnH;
-  const RectHit cancelRect = {cardX + kBorder + 16, btnY, btnW, btnH};
-  const RectHit confirmRect = {cardX + kBorder + 16 + btnW + btnGap, btnY, btnW, btnH};
+  const int contentH = 18 + msgH + 22 + btnH + 16;
 
   int sel = 0;  // Default to Cancel (safe)
+  neu::ModalRect modal{};
+  RectHit cancelRect{0, 0, 0, 0};
+  RectHit confirmRect{0, 0, 0, 0};
 
   auto drawDlg = [&]() {
-    dsn_set_clip(0, 0, -1, -1);
-    dsn_back_button(0, 0, 0, 0);
-    dsn_clear();
+    modal = neu::drawCenteredModalFrame(dev, baseW, contentH, bounds,
+                                        title ? title : "Confirm");
+    const int innerPadW = modal.innerW - 32;
+    const int btnGap = 12;
+    const int btnW = (innerPadW - btnGap) / 2;
+    const int btnY = modal.y + modal.h - neu::kModalBorder - 16 - btnH;
+    cancelRect = {modal.innerX + 16, btnY, btnW, btnH};
+    confirmRect = {modal.innerX + 16 + btnW + btnGap, btnY, btnW, btnH};
 
-    // Original eenk neubrutalist modal: sharp border, hard offset shadow, solid black header band.
-    neu::drawBox(cardX, cardY, cardW, cardH, kBorder, kShadow);
-    dsn_fill(cardX, cardY, cardW, hdrH, DSN_BLACK);
-    drawTextClamped(cardX + 16, cardY, cardW - 32, hdrH, title ? title : "Confirm",
-                    DSN_FONT_BODY, DSN_ALIGN_CENTER, DSN_TEXT_BOLD | DSN_TEXT_INVERTED);
-
-    int ty = cardY + hdrH + 18;
+    const int msgAreaH = std::max(0, (btnY - 12) - (modal.innerY + 12));
+    int ty = modal.innerY + 12 + std::max(0, (msgAreaH - msgH) / 2);
     for (const auto& ml : msgLines) {
       if (ty + bodyH > btnY - 8) break;
       if (ml.empty()) {
         ty += bodyH / 2;
       } else {
-        drawTextClamped(cardX + kBorder + 16, ty, innerW, bodyH, ml,
+        drawTextClamped(modal.innerX + 16, ty, innerPadW, bodyH, ml,
                         DSN_FONT_BODY, DSN_ALIGN_CENTER, 0);
         ty += lineStep;
       }
@@ -1404,6 +1403,7 @@ bool StoryPlayer::runConfirmDialog(const dsn_device_info& dev, const char* title
     } else if (type == DSN_EV_TAP) {
       const int tx = static_cast<int>(DSN_EV_X(ev));
       const int ty = static_cast<int>(DSN_EV_Y(ev));
+      if (!modal.contains(tx, ty)) return false;
       if (hitContains(tx, ty, cancelRect.x, cancelRect.y, cancelRect.w, cancelRect.h)) {
         return false;
       }
@@ -1414,7 +1414,7 @@ bool StoryPlayer::runConfirmDialog(const dsn_device_info& dev, const char* title
   }
 }
 
-bool StoryPlayer::runChapterPicker(const dsn_device_info& dev) {
+bool StoryPlayer::runChapterPicker(const dsn_device_info& dev, neu::ModalBounds& bounds) {
   std::vector<std::pair<size_t, std::string>> items;
   _saveStore.namedCheckpoints(items);
   if (items.empty()) return false;
@@ -1422,64 +1422,74 @@ bool StoryPlayer::runChapterPicker(const dsn_device_info& dev) {
   // Match native eenk: start focused on the most recent chapter.
   int sel = static_cast<int>(items.size()) - 1;
   const int w = dev.width;
+  const int availH = dev.height - static_cast<int>(dev.hint_height);
   const int bodyH = dsn_line_height(DSN_FONT_BODY);
-  const int smallH = dsn_line_height(DSN_FONT_SMALL);
-  const int barH = bodyH + 16;
-  constexpr int kBorder = 4;
-  constexpr int kShadow = 8;
-  const int cardX = kMarginX;
-  const int cardW = w - kMarginX * 2 - kShadow;
-  const int rowH = std::max(56, bodyH + 24);
-  const int listTop = 8 + barH + 22;
-  const int listBottom = static_cast<int>(dev.height) - static_cast<int>(dev.hint_height) - 24 - kShadow;
-  const int maxInnerH = std::max(rowH, listBottom - listTop - kBorder * 2);
-  const int rowsPerPage = std::max(1, maxInnerH / rowH);
+  const int hdrH = bodyH + 24;
+  const int baseW = std::min(w - kMarginX * 2 - neu::kModalShadow, 400);
+  const int rowH = std::max(54, bodyH + 22);
+  const int arrowRowH = 34;
+
+  const int maxModalH = std::max(hdrH + rowH + neu::kModalBorder,
+                                 (availH - 24 - neu::kModalShadow) & ~1);
+  const int maxBodyH = std::max(rowH, maxModalH - hdrH - neu::kModalBorder);
+  int rowsPerPage = std::max(1, maxBodyH / rowH);
+  if (static_cast<int>(items.size()) > rowsPerPage) {
+    // Reserve space for internal up/down page arrows when paginated.
+    rowsPerPage = std::max(1, (maxBodyH - arrowRowH * 2) / rowH);
+  }
+  rowsPerPage = std::min(rowsPerPage, 7);
   const int totalPages = (static_cast<int>(items.size()) + rowsPerPage - 1) / rowsPerPage;
+
+  neu::ModalRect modal{};
+  RectHit upArrowHit{0, 0, 0, 0};
+  RectHit downArrowHit{0, 0, 0, 0};
+  int listStartY = 0;
 
   auto drawPicker = [&]() {
     const int pageIdx = sel / rowsPerPage;
     const int pageStart = pageIdx * rowsPerPage;
     const int pageEnd = std::min(static_cast<int>(items.size()), pageStart + rowsPerPage);
     const int visibleCount = pageEnd - pageStart;
-    const int cardH = visibleCount * rowH + kBorder * 2;
+    const bool hasPrev = (pageIdx > 0);
+    const bool hasNext = (pageIdx + 1 < totalPages);
+    const int contentH = visibleCount * rowH + (hasPrev ? arrowRowH : 0) + (hasNext ? arrowRowH : 0);
 
-    dsn_set_clip(0, 0, -1, -1);
-    dsn_clear();
-    neu::drawBackArrow(kMarginX, 8, barH);
-    drawTextClamped(kMarginX + 32, 8, w - kMarginX * 2 - 96, barH, "Rewind to...",
-                    DSN_FONT_BODY, DSN_ALIGN_LEFT, DSN_TEXT_BOLD);
+    char pg[32] = {};
     if (totalPages > 1) {
-      char pg[32];
       std::snprintf(pg, sizeof(pg), "%d / %d", pageIdx + 1, totalPages);
-      drawTextClamped(w - kMarginX - 64, 8 + (barH - smallH) / 2, 64, smallH, pg,
-                      DSN_FONT_SMALL, DSN_ALIGN_RIGHT, 0);
-    }
-    dsn_line(kMarginX, 8 + barH, w - kMarginX, 8 + barH, 1, DSN_BLACK);
-
-    if (pageIdx > 0) {
-      neu::drawUpTriangle(w / 2, 8 + barH + 7);
     }
 
-    // Sharp neubrutalist chapter list card (matches test_rewind_to_submenu.bmp).
-    neu::drawBox(cardX, listTop, cardW, cardH, kBorder, kShadow);
+    modal = neu::drawCenteredModalFrame(dev, baseW, contentH, bounds, "Rewind to...",
+                                        totalPages > 1 ? pg : nullptr);
 
-    const int innerX = cardX + kBorder;
-    const int innerW = cardW - kBorder * 2;
+    int currY = modal.innerY;
+    upArrowHit = {0, 0, 0, 0};
+    downArrowHit = {0, 0, 0, 0};
+
+    if (hasPrev) {
+      upArrowHit = {modal.innerX, currY, modal.innerW, arrowRowH};
+      neu::drawUpTriangle(modal.innerX + modal.innerW / 2, currY + (arrowRowH - 7) / 2);
+      currY += arrowRowH;
+    }
+
+    listStartY = currY;
     for (int i = pageStart; i < pageEnd; ++i) {
-      const int y = listTop + kBorder + (i - pageStart) * rowH;
+      const int y = currY;
       const bool isSel = (i == sel);
       if (isSel) {
-        dsn_fill(innerX, y, innerW, rowH, DSN_BLACK);
-        neu::drawRightTriangle(innerX + 12, y + rowH / 2, DSN_WHITE);
+        dsn_fill(modal.innerX, y, modal.innerW, rowH, DSN_BLACK);
+        neu::drawRightTriangle(modal.innerX + 12, y + rowH / 2, DSN_WHITE);
       }
-      drawTextClamped(innerX + 32, y, innerW - 44, rowH,
+      drawTextClamped(modal.innerX + 32, y, modal.innerW - 44, rowH,
                       items[static_cast<size_t>(i)].second,
                       DSN_FONT_BODY, DSN_ALIGN_LEFT,
                       isSel ? (DSN_TEXT_BOLD | DSN_TEXT_INVERTED) : 0);
+      currY += rowH;
     }
 
-    if (pageIdx + 1 < totalPages) {
-      neu::drawDownTriangle(w / 2, listTop + cardH + kShadow + 8);
+    if (hasNext) {
+      downArrowHit = {modal.innerX, currY, modal.innerW, arrowRowH};
+      neu::drawDownTriangle(modal.innerX + modal.innerW / 2, currY + (arrowRowH - 7) / 2);
     }
 
     static const char kHints[] = "Back\nRewind\nUp\nDown";
@@ -1513,24 +1523,27 @@ bool StoryPlayer::runChapterPicker(const dsn_device_info& dev) {
     } else if (type == DSN_EV_CONFIRM || type == DSN_EV_TAP) {
       int pick = sel;
       if (type == DSN_EV_TAP) {
+        const int tx = static_cast<int>(DSN_EV_X(ev));
         const int ty = static_cast<int>(DSN_EV_Y(ev));
+        if (!modal.contains(tx, ty)) return false;
         const int pageIdx = sel / rowsPerPage;
         const int pageStart = pageIdx * rowsPerPage;
         const int pageEnd = std::min(static_cast<int>(items.size()), pageStart + rowsPerPage);
-        const int cardH = (pageEnd - pageStart) * rowH + kBorder * 2;
-        if (pageIdx > 0 && ty >= 8 + barH && ty < listTop) {
+        if (upArrowHit.h > 0 &&
+            hitContains(tx, ty, upArrowHit.x, upArrowHit.y, upArrowHit.w, upArrowHit.h)) {
           sel = (pageIdx - 1) * rowsPerPage;
           drawPicker();
           continue;
         }
-        if (pageIdx + 1 < totalPages && ty >= listTop + cardH) {
+        if (downArrowHit.h > 0 &&
+            hitContains(tx, ty, downArrowHit.x, downArrowHit.y, downArrowHit.w, downArrowHit.h)) {
           sel = (pageIdx + 1) * rowsPerPage;
           drawPicker();
           continue;
         }
         pick = -1;
         for (int i = pageStart; i < pageEnd; ++i) {
-          const int y = listTop + kBorder + (i - pageStart) * rowH;
+          const int y = listStartY + (i - pageStart) * rowH;
           if (ty >= y && ty < y + rowH) {
             pick = i;
             break;
@@ -1543,7 +1556,7 @@ bool StoryPlayer::runChapterPicker(const dsn_device_info& dev) {
       const auto& chosenItem = items[static_cast<size_t>(pick)];
       const std::string msg =
           "Rewind to \"" + chosenItem.second + "\"?\n\nProgress after this point will be lost.";
-      if (!runConfirmDialog(dev, "Confirm Rewind", msg, "Rewind")) {
+      if (!runConfirmDialog(dev, "Confirm Rewind", msg, "Rewind", bounds)) {
         drawPicker();
         continue;
       }
@@ -1561,6 +1574,7 @@ bool StoryPlayer::runStoryMenu(const dsn_device_info& dev) {
     Resume,
     RewindLast,
     RewindNamed,
+    Settings,
     Restart,
     BackToLibrary,
   };
@@ -1579,42 +1593,44 @@ bool StoryPlayer::runStoryMenu(const dsn_device_info& dev) {
   if (_saveStore.hasNamedCheckpoints()) {
     addOption("Rewind to...", MenuAction::RewindNamed);
   }
+  if (_settings) {
+    addOption("Settings", MenuAction::Settings);
+  }
   addOption("Restart Story", MenuAction::Restart);
   addOption("Back to Library", MenuAction::BackToLibrary);
 
   int sel = 0;
   const int w = dev.width;
   const int bodyH = dsn_line_height(DSN_FONT_BODY);
-  const int barH = bodyH + 16;
-  constexpr int kBorder = 4;
-  constexpr int kShadow = 8;
-  const int cardX = kMarginX;
-  const int cardW = w - kMarginX * 2 - kShadow;
-  const int rowH = std::max(56, bodyH + 24);
-  const int cardY = 8 + barH + 22;
-  const int cardH = static_cast<int>(options.size()) * rowH + kBorder * 2;
+  const int baseW = std::min(w - kMarginX * 2 - neu::kModalShadow, 400);
+  const int rowH = std::max(54, bodyH + 22);
+  const int contentH = static_cast<int>(options.size()) * rowH;
+
+  // Monotone bounds shared across Story Menu -> Rewind to... / Settings / Confirm
+  // so the centered modal never shrinks back over the halftoned story screen.
+  neu::ModalBounds bounds{};
+  neu::ModalRect modal{};
+  bool fontChanged = false;
+
+  auto applyFontChangeIfNeeded = [&]() {
+    if (!fontChanged) return;
+    invalidateWrapCache();
+    rebuildLayout(dev);
+    _scrollY = std::max(0, std::min(_scrollY, maxScrollY(dev)));
+    fontChanged = false;
+  };
 
   auto drawMenu = [&]() {
-    dsn_set_clip(0, 0, -1, -1);
-    dsn_clear();
-    neu::drawBackArrow(kMarginX, 8, barH);
-    drawTextClamped(kMarginX + 32, 8, w - kMarginX * 2 - 32, barH, "Story Menu",
-                    DSN_FONT_BODY, DSN_ALIGN_LEFT, DSN_TEXT_BOLD);
-    dsn_line(kMarginX, 8 + barH, w - kMarginX, 8 + barH, 1, DSN_BLACK);
+    modal = neu::drawCenteredModalFrame(dev, baseW, contentH, bounds, "Story Menu");
 
-    // Sharp neubrutalist menu box (matches test_story_menu_full.bmp).
-    neu::drawBox(cardX, cardY, cardW, cardH, kBorder, kShadow);
-
-    const int innerX = cardX + kBorder;
-    const int innerW = cardW - kBorder * 2;
     for (size_t i = 0; i < options.size(); ++i) {
-      const int y = cardY + kBorder + static_cast<int>(i) * rowH;
+      const int y = modal.innerY + static_cast<int>(i) * rowH;
       const bool isSel = (static_cast<int>(i) == sel);
       if (isSel) {
-        dsn_fill(innerX, y, innerW, rowH, DSN_BLACK);
-        neu::drawRightTriangle(innerX + 12, y + rowH / 2, DSN_WHITE);
+        dsn_fill(modal.innerX, y, modal.innerW, rowH, DSN_BLACK);
+        neu::drawRightTriangle(modal.innerX + 12, y + rowH / 2, DSN_WHITE);
       }
-      drawTextClamped(innerX + 32, y, innerW - 44, rowH, options[i],
+      drawTextClamped(modal.innerX + 32, y, modal.innerW - 44, rowH, options[i],
                       DSN_FONT_BODY, DSN_ALIGN_LEFT,
                       isSel ? (DSN_TEXT_BOLD | DSN_TEXT_INVERTED) : 0);
     }
@@ -1628,7 +1644,10 @@ bool StoryPlayer::runStoryMenu(const dsn_device_info& dev) {
   for (;;) {
     const unsigned ev = dsn_wait_event();
     const unsigned type = DSN_EV_TYPE(ev);
-    if (type == DSN_EV_BACK) return false;
+    if (type == DSN_EV_BACK) {
+      applyFontChangeIfNeeded();
+      return false;
+    }
     if (type == DSN_EV_PREV && sel > 0) {
       --sel;
       drawMenu();
@@ -1638,10 +1657,15 @@ bool StoryPlayer::runStoryMenu(const dsn_device_info& dev) {
     } else if (type == DSN_EV_CONFIRM || type == DSN_EV_TAP) {
       int pick = sel;
       if (type == DSN_EV_TAP) {
+        const int tx = static_cast<int>(DSN_EV_X(ev));
         const int ty = static_cast<int>(DSN_EV_Y(ev));
+        if (!modal.contains(tx, ty)) {
+          applyFontChangeIfNeeded();
+          return false;
+        }
         pick = -1;
         for (size_t i = 0; i < options.size(); ++i) {
-          const int y = cardY + kBorder + static_cast<int>(i) * rowH;
+          const int y = modal.innerY + static_cast<int>(i) * rowH;
           if (ty >= y && ty < y + rowH) {
             pick = static_cast<int>(i);
             break;
@@ -1653,15 +1677,17 @@ bool StoryPlayer::runStoryMenu(const dsn_device_info& dev) {
 
       switch (actions[static_cast<size_t>(pick)]) {
         case MenuAction::Resume:
+          applyFontChangeIfNeeded();
           return false;
 
         case MenuAction::RewindLast: {
           if (runConfirmDialog(
                   dev, "Confirm Rewind",
                   "Rewind to the last checkpoint?\n\nCurrent progress will be lost.",
-                  "Rewind")) {
+                  "Rewind", bounds)) {
             const int cpIdx = _saveStore.unnamedCheckpointIndex();
             if (cpIdx >= 0 && restoreCheckpointByIndex(dev, static_cast<size_t>(cpIdx))) {
+              fontChanged = false;
               return false;
             }
           }
@@ -1670,7 +1696,18 @@ bool StoryPlayer::runStoryMenu(const dsn_device_info& dev) {
         }
 
         case MenuAction::RewindNamed:
-          if (runChapterPicker(dev)) return false;
+          if (runChapterPicker(dev, bounds)) {
+            fontChanged = false;
+            return false;
+          }
+          drawMenu();
+          break;
+
+        case MenuAction::Settings:
+          if (_settings && runSettingsModal(dev, *_settings, bounds)) {
+            loadStoryFont();
+            fontChanged = true;
+          }
           drawMenu();
           break;
 
@@ -1678,11 +1715,12 @@ bool StoryPlayer::runStoryMenu(const dsn_device_info& dev) {
           if (runConfirmDialog(
                   dev, "Confirm Restart",
                   "Restart story from the beginning?\n\nProgress and checkpoints will be lost.",
-                  "Restart")) {
+                  "Restart", bounds)) {
             _saveStore.clearAll(_fsOps);
             startFresh();
             rebuildLayout(dev);
             scrollToLatestTurn(dev, /*showChoices=*/false);
+            fontChanged = false;
             return false;
           }
           drawMenu();
@@ -1696,7 +1734,9 @@ bool StoryPlayer::runStoryMenu(const dsn_device_info& dev) {
   }
 }
 
-bool StoryPlayer::run(const dsn_device_info& dev, const std::string& storyBinPath, bool isResume) {
+bool StoryPlayer::run(const dsn_device_info& dev, const std::string& storyBinPath,
+                      AppSettings& settings, bool isResume) {
+  _settings = &settings;
   showLoadingScreen(dev, storyBinPath, isResume);
 
   if (!loadStory(storyBinPath)) {

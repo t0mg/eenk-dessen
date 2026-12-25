@@ -1,0 +1,135 @@
+#include "SettingsModal.h"
+
+#include <algorithm>
+#include <cstring>
+#include <string>
+#include <vector>
+
+extern "C" {
+#include "dessen.h"
+}
+
+namespace eenk_dsn {
+
+namespace {
+
+void drawTextSingle(int x, int y, int w, int h, const char* s, int font, int align, int flags) {
+  if (!s || !s[0] || w <= 0 || h <= 0) return;
+  const int len = std::min(199, static_cast<int>(std::strlen(s)));
+  dsn_text_box(x, y, w, h, s, len, font, align, 1, flags);
+}
+
+}  // namespace
+
+bool runSettingsModal(const dsn_device_info& dev, AppSettings& settings,
+                      neu::ModalBounds& bounds) {
+  const bool hasSerif = AppSettings::hasSerifFont();
+
+  enum class SettingId {
+    CustomFonts,
+    DefaultFont,
+  };
+
+  std::vector<SettingId> ids;
+  ids.push_back(SettingId::CustomFonts);
+  if (hasSerif) {
+    ids.push_back(SettingId::DefaultFont);
+  }
+
+  const int bodyH = dsn_line_height(DSN_FONT_BODY);
+  const int rowH = std::max(56, bodyH + 24);
+  const int baseW = std::min(static_cast<int>(dev.width) - neu::kGutter * 2 - neu::kModalShadow, 400);
+  const int contentH = static_cast<int>(ids.size()) * rowH;
+
+  int sel = 0;
+  bool changed = false;
+  neu::ModalRect modal{};
+
+  auto drawModal = [&]() {
+    modal = neu::drawCenteredModalFrame(dev, baseW, contentH, bounds, "Settings");
+
+    for (size_t i = 0; i < ids.size(); ++i) {
+      const int y = modal.innerY + static_cast<int>(i) * rowH;
+      const bool isSel = (static_cast<int>(i) == sel);
+      if (isSel) {
+        dsn_fill(modal.innerX, y, modal.innerW, rowH, DSN_BLACK);
+        neu::drawRightTriangle(modal.innerX + 12, y + rowH / 2, DSN_WHITE);
+      }
+
+      const char* label = "";
+      const char* value = "";
+      switch (ids[i]) {
+        case SettingId::CustomFonts:
+          label = "Custom fonts";
+          value = settings.customFonts ? "On" : "Off";
+          break;
+        case SettingId::DefaultFont:
+          label = "Default font";
+          value = (settings.defaultFont == DefaultFont::Serif) ? "Serif" : "Sans";
+          break;
+      }
+
+      const int flags = isSel ? (DSN_TEXT_BOLD | DSN_TEXT_INVERTED) : 0;
+      const int valFlags = DSN_TEXT_BOLD | (isSel ? DSN_TEXT_INVERTED : 0);
+      const int valW = 92;
+      drawTextSingle(modal.innerX + 32, y, modal.innerW - 44 - valW, rowH,
+                     label, DSN_FONT_BODY, DSN_ALIGN_LEFT, flags);
+      drawTextSingle(modal.innerX + modal.innerW - 14 - valW, y, valW, rowH,
+                     value, DSN_FONT_BODY, DSN_ALIGN_RIGHT, valFlags);
+    }
+
+    static const char kHints[] = "Back\nToggle\nUp\nDown";
+    dsn_button_hints(kHints, static_cast<int>(sizeof(kHints) - 1));
+    dsn_refresh();
+  };
+
+  drawModal();
+  for (;;) {
+    const unsigned ev = dsn_wait_event();
+    const unsigned type = DSN_EV_TYPE(ev);
+    if (type == DSN_EV_BACK) return changed;
+
+    if (type == DSN_EV_PREV && sel > 0) {
+      --sel;
+      drawModal();
+    } else if (type == DSN_EV_NEXT && sel + 1 < static_cast<int>(ids.size())) {
+      ++sel;
+      drawModal();
+    } else if (type == DSN_EV_CONFIRM || type == DSN_EV_TAP) {
+      int pick = sel;
+      if (type == DSN_EV_TAP) {
+        const int tx = static_cast<int>(DSN_EV_X(ev));
+        const int ty = static_cast<int>(DSN_EV_Y(ev));
+        if (!modal.contains(tx, ty)) {
+          return changed;  // Tapping halftoned backdrop dismisses modal
+        }
+        pick = -1;
+        for (size_t i = 0; i < ids.size(); ++i) {
+          const int y = modal.innerY + static_cast<int>(i) * rowH;
+          if (ty >= y && ty < y + rowH) {
+            pick = static_cast<int>(i);
+            break;
+          }
+        }
+        if (pick < 0) continue;
+        sel = pick;
+      }
+
+      switch (ids[static_cast<size_t>(pick)]) {
+        case SettingId::CustomFonts:
+          settings.customFonts = !settings.customFonts;
+          break;
+        case SettingId::DefaultFont:
+          settings.defaultFont = (settings.defaultFont == DefaultFont::Serif)
+                                     ? DefaultFont::Sans
+                                     : DefaultFont::Serif;
+          break;
+      }
+      settings.save();
+      changed = true;
+      drawModal();
+    }
+  }
+}
+
+}  // namespace eenk_dsn
