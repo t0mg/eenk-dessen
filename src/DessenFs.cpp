@@ -34,15 +34,61 @@ class VectorWriter final : public eenk::IWriter {
   std::vector<uint8_t>& _out;
 };
 
-// Cache the most recently written .tmp payload so SaveStore's immediate
-// delete(dst) + rename(tmp, dst) skips a redundant SD round-trip.
-std::string g_lastWritePath;
-std::vector<uint8_t> g_lastWriteBytes;
+// Memory-backed staging for SaveStore's atomic ".tmp -> .sav" write pattern plus
+// a read-through cache of the latest written save file. On dessen, dsn_fs_write()
+// already writes a whole file in one host call, so staging ".tmp" in RAM avoids a
+// redundant 2x SD write + FAT delete on every turn, and serving subsequent reads
+// of existing checkpoints from RAM eliminates ~11 SD read syscalls per save.
+std::string g_pendingTmpPath;
+std::vector<uint8_t> g_pendingTmpBytes;
 
-void clearWriteCache() {
-  g_lastWritePath.clear();
-  std::vector<uint8_t>().swap(g_lastWriteBytes);
+std::string g_saveCachePath;
+std::vector<uint8_t> g_saveCacheBytes;
+
+void clearPendingTmp() {
+  g_pendingTmpPath.clear();
+  std::vector<uint8_t>().swap(g_pendingTmpBytes);
 }
+
+void clearSaveCache(const char* path = nullptr) {
+  if (!path || (!g_saveCachePath.empty() && g_saveCachePath == path)) {
+    g_saveCachePath.clear();
+    std::vector<uint8_t>().swap(g_saveCacheBytes);
+  }
+}
+
+bool endsWithTmp(const char* path) {
+  if (!path) return false;
+  const size_t n = std::strlen(path);
+  return n >= 4 && std::memcmp(path + n - 4, ".tmp", 4) == 0;
+}
+
+class MemoryReader final : public eenk::IReader {
+ public:
+  MemoryReader(const uint8_t* data, size_t len) : _data(data), _len(len) {}
+
+  size_t read(void* buf, size_t size) override {
+    if (!buf || size == 0 || _pos >= _len) return 0;
+    const size_t take = std::min(size, _len - _pos);
+    std::memcpy(buf, _data + _pos, take);
+    _pos += take;
+    return take;
+  }
+
+  bool seek(size_t offset) override {
+    if (offset > _len) return false;
+    _pos = offset;
+    return true;
+  }
+
+  size_t tell() const override { return _pos; }
+  size_t size() const override { return _len; }
+
+ private:
+  const uint8_t* _data;
+  size_t _len;
+  size_t _pos = 0;
+};
 
 bool writeWholeFile(const char* path, const uint8_t* data, size_t size) {
   if (!path || !path[0]) return false;
@@ -327,48 +373,87 @@ eenk::FileSystemOps makeEenkFileSystemOps() {
   eenk::FileSystemOps ops;
 
   ops.fileExists = [](const char* path) -> bool {
+    if (!path || !path[0]) return false;
+    if (!g_saveCachePath.empty() && g_saveCachePath == path) return true;
+    if (!g_pendingTmpPath.empty() && g_pendingTmpPath == path) return true;
     return fileExists(path);
   };
 
   ops.readStream = [](const char* path, const std::function<bool(eenk::IReader&)>& fn) -> bool {
-    if (!path || !fileExists(path)) return false;
-    DessenFileReader reader(path);
+    if (!path || !path[0]) return false;
+    if (!g_saveCachePath.empty() && g_saveCachePath == path) {
+      MemoryReader reader(g_saveCacheBytes.data(), g_saveCacheBytes.size());
+      return fn(reader);
+    }
+    if (!g_pendingTmpPath.empty() && g_pendingTmpPath == path) {
+      MemoryReader reader(g_pendingTmpBytes.data(), g_pendingTmpBytes.size());
+      return fn(reader);
+    }
+    // Load the save file in a single fast read and cache it in RAM so subsequent
+    // checkpoint rewrites during gameplay need 0 SD reads.
+    std::vector<uint8_t> bytes;
+    if (!readWholeFile(path, bytes, 512u * 1024)) return false;
+    g_saveCachePath = path;
+    g_saveCacheBytes = std::move(bytes);
+    MemoryReader reader(g_saveCacheBytes.data(), g_saveCacheBytes.size());
     return fn(reader);
   };
 
   ops.writeStream = [](const char* path, const std::function<bool(eenk::IWriter&)>& fn) -> bool {
     if (!path || !path[0]) return false;
     std::vector<uint8_t> bytes;
-    bytes.reserve(4096);
+    bytes.reserve(8192);
     VectorWriter writer(bytes);
     if (!fn(writer)) return false;
+    // Stage ".tmp" saves in RAM; renameFile() performs the single real dsn_fs_write().
+    if (endsWithTmp(path)) {
+      g_pendingTmpPath = path;
+      g_pendingTmpBytes = std::move(bytes);
+      return true;
+    }
     if (!writeWholeFile(path, bytes.data(), bytes.size())) return false;
-    g_lastWritePath = path;
-    g_lastWriteBytes = std::move(bytes);
+    g_saveCachePath = path;
+    g_saveCacheBytes = std::move(bytes);
     return true;
   };
 
   ops.renameFile = [](const char* oldPath, const char* newPath) -> bool {
     if (!oldPath || !newPath) return false;
-    bool ok = false;
-    if (!g_lastWritePath.empty() && g_lastWritePath == oldPath) {
-      ok = writeWholeFile(newPath, g_lastWriteBytes.data(), g_lastWriteBytes.size());
-      clearWriteCache();
-    } else {
-      std::vector<uint8_t> bytes;
-      if (!readWholeFile(oldPath, bytes, 512u * 1024)) return false;
-      ok = writeWholeFile(newPath, bytes.data(), bytes.size());
+    if (!g_pendingTmpPath.empty() && g_pendingTmpPath == oldPath) {
+      if (!writeWholeFile(newPath, g_pendingTmpBytes.data(), g_pendingTmpBytes.size())) {
+        clearPendingTmp();
+        clearSaveCache(newPath);
+        return false;
+      }
+      g_saveCachePath = newPath;
+      g_saveCacheBytes = std::move(g_pendingTmpBytes);
+      g_pendingTmpPath.clear();
+      return true;
     }
-    if (!ok) return false;
+    std::vector<uint8_t> bytes;
+    if (!readWholeFile(oldPath, bytes, 512u * 1024)) return false;
+    if (!writeWholeFile(newPath, bytes.data(), bytes.size())) {
+      clearSaveCache(newPath);
+      return false;
+    }
+    g_saveCachePath = newPath;
+    g_saveCacheBytes = std::move(bytes);
     dsn_fs_delete(oldPath, static_cast<int>(std::strlen(oldPath)));
     return true;
   };
 
   ops.deleteFile = [](const char* path) -> bool {
     if (!path || !path[0]) return false;
-    if (!g_lastWritePath.empty() && g_lastWritePath == path) {
-      clearWriteCache();
+    if (!g_pendingTmpPath.empty() && g_pendingTmpPath == path) {
+      clearPendingTmp();
+      return true;
     }
+    // Skip redundant SD delete right before renameFile(path + ".tmp", path);
+    // dsn_fs_write() overwrites `path` in a single host call.
+    if (!g_pendingTmpPath.empty() && g_pendingTmpPath == std::string(path) + ".tmp") {
+      return true;
+    }
+    clearSaveCache(path);
     return dsn_fs_delete(path, static_cast<int>(std::strlen(path))) >= 0;
   };
 

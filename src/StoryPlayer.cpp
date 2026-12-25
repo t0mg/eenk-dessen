@@ -62,6 +62,132 @@ size_t countHistoryChars(const std::deque<eenk::Paragraph>& hist) {
   return n;
 }
 
+bool storyMayHaveChapterTags(const std::vector<uint8_t>& buf) {
+  if (buf.size() < 7) return false;
+  const uint8_t* p = buf.data();
+  const size_t limit = buf.size() - 7;
+  for (size_t i = 0; i <= limit; ++i) {
+    if ((p[i] | 0x20u) != 'c') continue;
+    if ((p[i + 1] | 0x20u) != 'h') continue;
+    if ((p[i + 2] | 0x20u) == 'a' && (p[i + 3] | 0x20u) == 'p' &&
+        (p[i + 4] | 0x20u) == 't' && (p[i + 5] | 0x20u) == 'e' &&
+        (p[i + 6] | 0x20u) == 'r') {
+      return true;
+    }
+    if (i + 10 <= buf.size() && (p[i + 2] | 0x20u) == 'e' &&
+        (p[i + 3] | 0x20u) == 'c' && (p[i + 4] | 0x20u) == 'k' &&
+        (p[i + 5] | 0x20u) == 'p' && (p[i + 6] | 0x20u) == 'o' &&
+        (p[i + 7] | 0x20u) == 'i' && (p[i + 8] | 0x20u) == 'n' &&
+        (p[i + 9] | 0x20u) == 't') {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Format parsed StyledRuns for CrossPoint's native Sans font (which supports
+// Regular and Bold, but not Italic).
+//   - Strips all markdown/HTML tags via `runs` so raw `_` / `*` / `<i>` never leak.
+//   - Pure Bold / BoldItalic lines are flagged `outAllBold = true` and rendered bold.
+//   - Italic spans are wrapped in double quotes `"..."` (or single quotes `'...'`
+//     when already inside double-quoted dialogue) unless already quoted, so italic
+//     thoughts/notes remain visually distinct from plain prose.
+std::string formatRunsForNative(const std::vector<eenk::StyledRun>& runs, bool& outAllBold) {
+  outAllBold = false;
+  if (runs.empty()) return {};
+
+  bool anyNonWs = false;
+  bool allBold = true;
+  bool anyRegular = false;
+  for (const auto& r : runs) {
+    bool hasNonWs = false;
+    for (char c : r.text) {
+      if (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
+        hasNonWs = true;
+        break;
+      }
+    }
+    if (!hasNonWs) continue;
+    anyNonWs = true;
+    if (r.style != eenk::TextStyle::Bold && r.style != eenk::TextStyle::BoldItalic) {
+      allBold = false;
+    }
+    if (r.style == eenk::TextStyle::Regular || r.style == eenk::TextStyle::Bold) {
+      anyRegular = true;
+    }
+  }
+
+  // Pure Bold / BoldItalic heading or choice (e.g. ___PSYPHON___) -> bold text, no quotes.
+  if (anyNonWs && allBold) {
+    outAllBold = true;
+    std::string out;
+    for (const auto& r : runs) out += r.text;
+    size_t s = 0;
+    while (s < out.size() && (out[s] == ' ' || out[s] == '\t')) ++s;
+    size_t e = out.size();
+    while (e > s && (out[e - 1] == ' ' || out[e - 1] == '\t')) --e;
+    return out.substr(s, e - s);
+  }
+
+  auto isItalicStyle = [](eenk::TextStyle st) {
+    return st == eenk::TextStyle::Italic || st == eenk::TextStyle::BoldItalic;
+  };
+  auto isQuoteChar = [](char c) {
+    return c == '"' || c == '\'';
+  };
+
+  std::string out;
+  bool inDoubleQuotes = false;
+  size_t i = 0;
+  while (i < runs.size()) {
+    if (!isItalicStyle(runs[i].style)) {
+      for (char c : runs[i].text) {
+        if (c == '"') inDoubleQuotes = !inDoubleQuotes;
+        out.push_back(c);
+      }
+      ++i;
+      continue;
+    }
+
+    std::string span;
+    while (i < runs.size() && isItalicStyle(runs[i].style)) {
+      span += runs[i].text;
+      ++i;
+    }
+
+    size_t lead = 0;
+    while (lead < span.size() && (span[lead] == ' ' || span[lead] == '\t' || span[lead] == '\n')) {
+      ++lead;
+    }
+    size_t trail = span.size();
+    while (trail > lead &&
+           (span[trail - 1] == ' ' || span[trail - 1] == '\t' || span[trail - 1] == '\n')) {
+      --trail;
+    }
+
+    if (lead >= trail) {
+      out += span;
+      continue;
+    }
+
+    out.append(span, 0, lead);
+    const std::string core = span.substr(lead, trail - lead);
+    const bool alreadyQuoted =
+        core.size() >= 2 && isQuoteChar(core.front()) && isQuoteChar(core.back());
+    if (alreadyQuoted) {
+      out += core;
+    } else {
+      const char q = (anyRegular && inDoubleQuotes) ? '\'' : '"';
+      out.push_back(q);
+      out += core;
+      out.push_back(q);
+    }
+    out.append(span, trail, span.size() - trail);
+  }
+
+  return out;
+}
+
 bool hitContains(int x, int y, int rx, int ry, int rw, int rh) {
   return rw > 0 && rh > 0 && x >= rx && x < rx + rw && y >= ry && y < ry + rh;
 }
@@ -261,6 +387,7 @@ bool StoryPlayer::loadStory(const std::string& storyBinPath) {
   }
   const uint32_t dtInk = PerfLog::nowSec() - tInk0;
   _autoCheckpoint = _meta.hasAutoCheckpoint();
+  _hasChapterTags = storyMayHaveChapterTags(_storyBytes);
 
   // Load custom / serif .epdfont family according to user AppSettings.
   const uint32_t tFont0 = PerfLog::nowSec();
@@ -403,7 +530,7 @@ size_t StoryPlayer::applyTurn(bool markPreviousOld, const std::string* skipCheck
   // knot tag firing on line 1 records the exact start of the chapter before line 1
   // is consumed, allowing full replay from the opening sentence on rewind.
   std::vector<uint8_t> preTurnSnap;
-  if (_turnCount > 0) {
+  if (_turnCount > 0 && _hasChapterTags) {
     _runner.createSnapshotBytes(preTurnSnap);
   }
   std::vector<std::string> seenNamedInTurn;
@@ -528,10 +655,15 @@ int StoryPlayer::measureNativeWord(const std::string& word) const {
 }
 
 void StoryPlayer::wrapNativeText(const std::string& text, int maxWidth,
-                                 std::vector<std::vector<eenk::StyledRun>>& outLines) const {
+                                 std::vector<std::vector<eenk::StyledRun>>& outLines,
+                                 eenk::TextStyle lineStyle) const {
   outLines.clear();
   if (text.empty() || maxWidth <= 0) return;
 
+  const int measureFlags =
+      (lineStyle == eenk::TextStyle::Bold || lineStyle == eenk::TextStyle::BoldItalic)
+          ? DSN_TEXT_BOLD
+          : 0;
   const int spaceW = measureNativeWord(" ");
   std::vector<std::string> lineWords;
   int curW = 0;
@@ -550,8 +682,8 @@ void StoryPlayer::wrapNativeText(const std::string& text, int maxWidth,
   auto flushLine = [&](std::vector<std::string>& carry) {
     while (!lineWords.empty()) {
       std::string joined = joinWords(lineWords);
-      if (lineWords.size() == 1 || measureNativeWidth(joined, DSN_FONT_BODY, 0) <= maxWidth) {
-        outLines.push_back({eenk::StyledRun(std::move(joined), eenk::TextStyle::Regular)});
+      if (lineWords.size() == 1 || measureNativeWidth(joined, DSN_FONT_BODY, measureFlags) <= maxWidth) {
+        outLines.push_back({eenk::StyledRun(std::move(joined), lineStyle)});
         lineWords.clear();
         curW = 0;
         return;
@@ -656,7 +788,10 @@ void StoryPlayer::rebuildLayout(const dsn_device_info& dev) {
       if (_font.isLoaded()) {
         _font.wrapRuns(para.runs, contentW, cachedLines);
       } else {
-        wrapNativeText(para.plainText(), contentW, cachedLines);
+        bool allBold = false;
+        const std::string formatted = formatRunsForNative(para.runs, allBold);
+        wrapNativeText(formatted, contentW, cachedLines,
+                       allBold ? eenk::TextStyle::Bold : eenk::TextStyle::Regular);
       }
       ++newlyWrapped;
     }
@@ -739,7 +874,10 @@ void StoryPlayer::rebuildLayout(const dsn_device_info& dev) {
     if (_font.isLoaded()) {
       _font.wrapRuns(ch.runs, choiceTextW, cl.lines);
     } else {
-      wrapNativeText(ch.rawText, choiceTextW, cl.lines);
+      bool allBold = false;
+      const std::string formatted = formatRunsForNative(ch.runs, allBold);
+      wrapNativeText(formatted, choiceTextW, cl.lines,
+                     allBold ? eenk::TextStyle::Bold : eenk::TextStyle::Regular);
     }
     if (cl.lines.empty()) {
       cl.lines.push_back({eenk::StyledRun(ch.rawText, eenk::TextStyle::Regular)});
@@ -812,11 +950,12 @@ void StoryPlayer::drawChoicePill(const dsn_device_info& dev, size_t idx, int cy,
   const int barW = std::min(static_cast<int>(dev.width) - barX, contentW + 8);
   dsn_fill(barX, cy, barW, cl.height, DSN_WHITE);
 
-  // Original eenk neubrutalist choice style (matches test_choices_touch.bmp):
-  //   - Selected (or newly tapped unselected) -> crisp solid black bar + white ▸ + white text
-  //   - Activated/pressed on already-selected -> white blink with thick 3px black border + black ▸
+  // Consistent neubrutalist choice style (matches eenk goldens):
+  //   - Activated/pressed (whether previously selected or not) -> white box with
+  //     crisp 3px black border + black ▸ + black text
+  //   - Selected (idle) -> solid black bar + white ▸ + white text
   //   - Normal unselected -> clean unboxed black text indented by kChoiceIndicatorW
-  const bool filledBlack = isPressed ? !isSelected : isSelected;
+  const bool filledBlack = isSelected && !isPressed;
   if (filledBlack) {
     dsn_fill(barX, cy, barW, cl.height, DSN_BLACK);
   } else if (isPressed) {
@@ -853,8 +992,15 @@ void StoryPlayer::drawChoicePill(const dsn_device_info& dev, size_t idx, int cy,
       _font.drawRuns(textX, ly, textW, lineRuns, textColor);
     } else {
       std::string plain;
-      for (const auto& r : lineRuns) plain += r.text;
-      drawTextClamped(textX, ly, textW, lh, plain, DSN_FONT_BODY, DSN_ALIGN_LEFT, textFlags);
+      bool boldLine = false;
+      for (const auto& r : lineRuns) {
+        plain += r.text;
+        if (r.style == eenk::TextStyle::Bold || r.style == eenk::TextStyle::BoldItalic) {
+          boldLine = true;
+        }
+      }
+      drawTextClamped(textX, ly, textW, lh, plain, DSN_FONT_BODY, DSN_ALIGN_LEFT,
+                      textFlags | (boldLine ? DSN_TEXT_BOLD : 0));
     }
     ly += lh;
   }
@@ -960,8 +1106,15 @@ void StoryPlayer::draw(const dsn_device_info& dev) {
         _font.drawRuns(kMarginX, lineY, contentW, *vl.runs, DSN_BLACK, /*halftone=*/vl.isOld);
       } else {
         std::string plain;
-        for (const auto& r : *vl.runs) plain += r.text;
-        drawTextClamped(kMarginX, lineY, contentW, lh, plain, DSN_FONT_BODY, DSN_ALIGN_LEFT, 0);
+        bool boldLine = false;
+        for (const auto& r : *vl.runs) {
+          plain += r.text;
+          if (r.style == eenk::TextStyle::Bold || r.style == eenk::TextStyle::BoldItalic) {
+            boldLine = true;
+          }
+        }
+        drawTextClamped(kMarginX, lineY, contentW, lh, plain, DSN_FONT_BODY, DSN_ALIGN_LEFT,
+                        boldLine ? DSN_TEXT_BOLD : 0);
       }
     }
   }

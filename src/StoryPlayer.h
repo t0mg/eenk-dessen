@@ -70,7 +70,8 @@ class StoryPlayer {
   void updateChoiceHighlight(const dsn_device_info& dev, int oldIdx, int newIdx);
   int measureNativeWord(const std::string& word) const;
   void wrapNativeText(const std::string& text, int maxWidth,
-                      std::vector<std::vector<eenk::StyledRun>>& outLines) const;
+                      std::vector<std::vector<eenk::StyledRun>>& outLines,
+                      eenk::TextStyle lineStyle = eenk::TextStyle::Regular) const;
 
   bool runStoryMenu(const dsn_device_info& dev);
   bool runChapterPicker(const dsn_device_info& dev, neu::ModalBounds& bounds);
@@ -112,6 +113,7 @@ class StoryPlayer {
   std::vector<uint8_t> _storyBytes;
   eenk::StoryMetadata _meta{};
   bool _autoCheckpoint = false;
+  bool _hasChapterTags = false;
   eenk::StoryRunner _runner;
   eenk::SaveStore _saveStore;
   eenk::FileSystemOps _fsOps;
