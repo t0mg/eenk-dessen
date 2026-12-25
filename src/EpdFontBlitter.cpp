@@ -149,7 +149,7 @@ bool EpdFontFace::load(const char* path, uint8_t twoBitThreshold) {
     }
   }
 
-  // Populate O(1) ASCII lookup cache.
+  // Populate O(1) ASCII lookup cache and measure actual rendered glyph vertical bounds.
   for (int c = 0; c < kAsciiCount; ++c) {
     _asciiLut[c] = -1;
   }
@@ -167,6 +167,27 @@ bool EpdFontFace::load(const char* path, uint8_t twoBitThreshold) {
     }
   }
 
+  _asciiMaxTop = 0;
+  _asciiMinBot = 0;
+  for (int c = 0; c < kAsciiCount; ++c) {
+    const int32_t idx = _asciiLut[c];
+    if (idx < 0) continue;
+    const Glyph& g = _glyphs[static_cast<size_t>(idx)];
+    if (g.height == 0) continue;
+    if (g.top > _asciiMaxTop) _asciiMaxTop = g.top;
+    const int bot = g.top - static_cast<int>(g.height);
+    if (bot < _asciiMinBot) _asciiMinBot = bot;
+  }
+
+  _allMaxTop = _asciiMaxTop;
+  _allMinBot = _asciiMinBot;
+  for (const auto& g : _glyphs) {
+    if (g.height == 0) continue;
+    if (g.top > _allMaxTop) _allMaxTop = g.top;
+    const int bot = g.top - static_cast<int>(g.height);
+    if (bot < _allMinBot) _allMinBot = bot;
+  }
+
   return true;
 }
 
@@ -175,6 +196,10 @@ void EpdFontFace::unload() {
   std::vector<Glyph>().swap(_glyphs);
   std::vector<uint8_t>().swap(_bitmap1b);
   for (int i = 0; i < kAsciiCount; ++i) _asciiLut[i] = -1;
+  _asciiMaxTop = 0;
+  _asciiMinBot = 0;
+  _allMaxTop = 0;
+  _allMinBot = 0;
 }
 
 const EpdFontFace::Glyph* EpdFontFace::findGlyph(uint32_t cp) const {
@@ -236,8 +261,26 @@ bool EpdFontFamilyBlitter::loadFamily(const char* storyDir, const char* fontStem
 
   const size_t slash = chosenBase.find_last_of('/');
   _loadedName = (slash == std::string::npos) ? chosenBase : chosenBase.substr(slash + 1);
-  _lineHeight = std::max(16, _faces[0].advanceY());
-  _ascender = std::max(12, _faces[0].ascender());
+
+  // Normalize fonts whose TTF OS/2 metrics bake large empty line-gap padding
+  // above the glyphs (e.g. Quantico: advanceY=42, ascender=32 for 21px caps
+  // with a 30px ASCII ink span) so line density stays consistent across stories.
+  int effAdvY = std::max(16, _faces[0].advanceY());
+  int effAsc = std::max(12, _faces[0].ascender());
+  const int asciiTop = _faces[0].asciiMaxTop();
+  const int asciiBot = _faces[0].asciiMinBot();
+  const int asciiSpan = asciiTop - asciiBot;
+  if (asciiTop > 0 && asciiSpan >= 16) {
+    if (effAdvY > asciiSpan) {
+      effAdvY = asciiSpan;
+    }
+    const int targetAsc = std::max(asciiTop + 2, std::min(_faces[0].allMaxTop(), asciiTop + 3));
+    if (effAsc > targetAsc) {
+      effAsc = targetAsc;
+    }
+  }
+  _lineHeight = std::max(16, effAdvY);
+  _ascender = std::max(12, effAsc);
   return true;
 }
 

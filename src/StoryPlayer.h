@@ -75,10 +75,20 @@ class StoryPlayer {
 
   void pageForward(const dsn_device_info& dev);
   void pageBackward(const dsn_device_info& dev);
-  void scrollToLatestTurn(const dsn_device_info& dev);
+  void scrollToLatestTurn(const dsn_device_info& dev, bool showChoices);
+  void revealChoices(const dsn_device_info& dev);
+  void scrollToChoices(const dsn_device_info& dev);
+  void scrollToSelectedChoice(const dsn_device_info& dev);
   void selectChoice(const dsn_device_info& dev, size_t idx);
 
   int narrativeLineHeight() const;
+  int indicatorHeight() const;
+  void updateContentHeight(const dsn_device_info& dev);
+  int maxScrollY(const dsn_device_info& dev) const;
+  bool isNarrativeEndReached(const dsn_device_info& dev) const;
+  bool isAllChoicesVisible(const dsn_device_info& dev) const;
+  bool isAnyChoiceVisible(const dsn_device_info& dev) const;
+  bool isSelectedChoiceVisible(const dsn_device_info& dev) const;
   int viewportTop() const;
   int viewportBottom(const dsn_device_info& dev) const;
 
@@ -114,6 +124,8 @@ class StoryPlayer {
   mutable bool _nativeCharCacheInit = false;
 
   std::vector<eenk::ChoiceInfo> _choices;
+  bool _choicesRevealed = false;
+  bool _loadedFromSave = false;
   bool _storyEnded = false;
   bool _needsSave = false;
   std::string _errorMsg;
@@ -139,6 +151,7 @@ class StoryPlayer {
   std::vector<int> _choiceDrawY;
   RectHit _menuBtnRect{0, 0, 0, 0};
   RectHit _endMenuBtnRect{0, 0, 0, 0};
+  RectHit _inlineIndicatorRect{0, 0, 0, 0};
 };
 
 }  // namespace eenk_dsn

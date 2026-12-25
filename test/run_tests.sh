@@ -59,9 +59,9 @@ echo "$out" | grep -q "eenk" || { echo "FAIL: missing Library header"; exit 1; }
 echo "  PASS"
 
 if [[ -f "$STAGING/stories/psyphon/core.bin" ]]; then
-  # 3. Play PSYPHON with custom Quantico + Quantico-italic .epdfont, make a choice, save
-  echo "[test 3] Play PSYPHON (custom .epdfont + rich text + ENK3 save)..."
-  out="$(printf "nnccbb" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
+  # 3. Play PSYPHON with custom Quantico + Quantico-italic .epdfont, reveal choices, make a choice, save
+  echo "[test 3] Play PSYPHON (custom .epdfont + rich text + two-step reveal + ENK3 save)..."
+  out="$(printf "nncccbb" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
     DESSEN_FS_ROOT="$STAGING" DESSEN_SNAPSHOT="$ROOT/build/test_psyphon_after_back.png" \
     "$RUNNER" "$APP")"
   [[ -f "$STAGING/app/save-psyphon.sav" ]] || { echo "FAIL: save-psyphon.sav not created"; exit 1; }
@@ -102,27 +102,30 @@ if [[ -f "$ROOT/test/fixtures/checkpoints_demo/story.bin" ]]; then
   rm -rf "$CP_STG" && mkdir -p "$CP_STG/stories/checkpoints_demo"
   cp "$ROOT/test/fixtures/checkpoints_demo/story.bin" "$CP_STG/stories/checkpoints_demo/"
 
-  # Enter story -> Enter Act II -> Take deadly trap -> Story Ended
-  out="$(printf "ccc" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=466x788 \
+  # Enter story (c) -> reveal Act I choices (c) -> Enter Act II (c) -> reveal Act II choices (c)
+  # -> Take deadly trap (c) -> reveal story end (c)
+  out="$(printf "cccccc" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=466x788 \
     DESSEN_FS_ROOT="$CP_STG" "$RUNNER" "$APP")"
   echo "$out" | grep -q -- "-- The End --" || { echo "FAIL: expected story ending"; exit 1; }
   echo "$out" | grep -q "Story Menu" || { echo "FAIL: expected Story Menu pill at story end"; exit 1; }
 
-  # Relaunch (auto-resume death screen) -> Confirm (Story Menu) -> Rewind to last checkpoint (@autocheckpoint)
+  # Relaunch (auto-resume death screen, choices/end already revealed) -> Confirm (Story Menu)
+  # -> Rewind to last checkpoint (@autocheckpoint) -> choices immediately visible
   out="$(printf "cncnc" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=466x788 \
     DESSEN_FS_ROOT="$CP_STG" "$RUNNER" "$APP")"
   echo "$out" | grep -q "Rewind to last checkpoint" || { echo "FAIL: missing @autocheckpoint menu option"; exit 1; }
   echo "$out" | grep -q "Take the safe exit" || { echo "FAIL: @autocheckpoint did not restore Act II choices"; exit 1; }
 
-  # Open Story Menu (C) -> Rewind to... (nn c) -> Act II (preselected, c Confirm, n c Rewind) -> replays Act II from line 1
+  # Open Story Menu (C) -> Rewind to... (nn c) -> Act II (preselected, c Confirm, n c Rewind)
+  # Replays Act II from line 1 with choices initially hidden until reveal!
   out="$(printf "Cnnccnc" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=466x788 \
     DESSEN_FS_ROOT="$CP_STG" "$RUNNER" "$APP")"
   echo "$out" | grep -q "Act II - The Vault" || { echo "FAIL: Act II missing from chapter picker"; exit 1; }
   echo "$out" | grep -q "Inside the silent vault" || { echo "FAIL: Act II chapter rewind did not replay line 1"; exit 1; }
 
   # Unnamed checkpoint after Act II was pruned, so Rewind to... is now menu item #1:
-  # Open Story Menu (C) -> Rewind to... (n c) -> p (Act I) -> c (Confirm) -> n c (Rewind)
-  out="$(printf "Cncpcnc" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=466x788 \
+  # Open Story Menu (C) -> Rewind to... (n c) -> p (Act I) -> c (Confirm) -> n c (Rewind) -> c (reveal choices)
+  out="$(printf "Cncpcncc" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=466x788 \
     DESSEN_FS_ROOT="$CP_STG" "$RUNNER" "$APP")"
   echo "$out" | grep -q "Enter Act II" || { echo "FAIL: Act I chapter rewind did not restore Act I choices"; exit 1; }
 
@@ -134,6 +137,33 @@ if [[ -f "$ROOT/test/fixtures/checkpoints_demo/story.bin" ]]; then
     echo "FAIL: Act II was not pruned after rewinding to Act I"
     exit 1
   fi
+  echo "  PASS"
+fi
+
+if [[ -f "$ROOT/test/fixtures/long_turn_demo/story.bin" ]]; then
+  # 8. Verify a 269-line turn (> kHistoryTargetLines) opens at line 1 with choices hidden,
+  #    and only reveals choices after scrolling to the very end of the narrative.
+  echo "[test 8] Long turn opens at line 1 with two-step choice reveal..."
+  LT_STG="$STAGING/lt_test"
+  rm -rf "$LT_STG" && mkdir -p "$LT_STG/stories/long_turn_demo"
+  cp "$ROOT/test/fixtures/long_turn_demo/story.bin" "$LT_STG/stories/long_turn_demo/"
+
+  # Open story (c) -> reveal menu choices (c) -> select "Informations sur le jeu" (c)
+  out="$(printf "ccc" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=466x788 \
+    DESSEN_FS_ROOT="$LT_STG" "$RUNNER" "$APP")"
+  echo "$out" | grep -q "SECTION 1 OPENING" || { echo "FAIL: long turn did not open at line 1"; exit 1; }
+  if echo "$out" | grep -q "Start Adventure"; then
+    echo "FAIL: choices were prematurely visible on page 1 of a long turn"
+    exit 1
+  fi
+
+  # Page all the way through the 269 lines (~16 screens + 1 reveal press) from line 1:
+  # Reset active_story? No, re-run in a single fresh session with 22 'n' presses to reach choices.
+  rm -rf "$LT_STG/app"
+  out="$(printf "ccc%s" "$(printf 'n%.0s' {1..22})" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=466x788 \
+    DESSEN_FS_ROOT="$LT_STG" "$RUNNER" "$APP")"
+  echo "$out" | grep -q "FINAL LINE" || { echo "FAIL: did not reach final narrative line"; exit 1; }
+  echo "$out" | grep -q "Start Adventure" || { echo "FAIL: choices did not reveal after reaching end of long turn"; exit 1; }
   echo "  PASS"
 fi
 

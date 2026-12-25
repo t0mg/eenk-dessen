@@ -116,6 +116,92 @@ int StoryPlayer::viewportBottom(const dsn_device_info& dev) const {
   return static_cast<int>(dev.height) - static_cast<int>(dev.hint_height) - 24;
 }
 
+int StoryPlayer::indicatorHeight() const {
+  if (_choices.empty() && !_storyEnded) return 0;
+  // Matches native eenk InkDisplayManager::getIndicatorHeight():
+  // 12px top margin + 2px rule + 8px gap + 7px down triangle + 12px bottom margin.
+  return 41;
+}
+
+void StoryPlayer::updateContentHeight(const dsn_device_info& dev) {
+  (void)dev;
+  if (!_choicesRevealed) {
+    _totalContentH = _totalNarrativeH + indicatorHeight();
+    return;
+  }
+  if (!_choiceLayouts.empty()) {
+    _totalContentH = _totalNarrativeH + _choiceMetrics.totalHeight;
+  } else if (_storyEnded) {
+    const int bodyH = dsn_line_height(DSN_FONT_BODY);
+    const int endBtnH = std::max(48, bodyH + 22);
+    _totalContentH = _totalNarrativeH + 16 + bodyH + 16 + endBtnH + 12;
+  } else {
+    _totalContentH = _totalNarrativeH;
+  }
+}
+
+int StoryPlayer::maxScrollY(const dsn_device_info& dev) const {
+  const int vpH = std::max(1, viewportBottom(dev) - viewportTop());
+  if (_totalContentH <= vpH) return 0;
+  // Match native eenk InkDisplayManager::updateMaxScrollY():
+  // Allow prose paging to open the final short page at its exact first unread
+  // line without repeating earlier lines, and stay in-place when choices reveal.
+  const int bottomPinnedMax = _totalContentH - vpH;
+  const int lastLineTop = (!_lines.empty() && _lineOffsets.size() > _lines.size() - 1)
+                              ? _lineOffsets[_lines.size() - 1]
+                              : 0;
+  return std::max(bottomPinnedMax, lastLineTop);
+}
+
+bool StoryPlayer::isNarrativeEndReached(const dsn_device_info& dev) const {
+  if (_lines.empty()) return true;
+  const int vpH = std::max(1, viewportBottom(dev) - viewportTop());
+  const size_t lastIdx = _lines.size() - 1;
+  return (_scrollY + vpH >= _lineOffsets[lastIdx] + _lines[lastIdx].drawHeight);
+}
+
+bool StoryPlayer::isAllChoicesVisible(const dsn_device_info& dev) const {
+  if (_choices.empty() && !_storyEnded) return true;
+  if (!_choicesRevealed) return false;
+  const int vpH = std::max(1, viewportBottom(dev) - viewportTop());
+  return (_scrollY <= _totalNarrativeH + 2) && (_scrollY + vpH >= _totalContentH - 2);
+}
+
+bool StoryPlayer::isAnyChoiceVisible(const dsn_device_info& dev) const {
+  if (!_choicesRevealed || _choiceLayouts.empty()) return false;
+  const int vpH = std::max(1, viewportBottom(dev) - viewportTop());
+  int choiceTop = _totalNarrativeH + _choiceMetrics.marginY;
+  for (size_t i = 0; i < _choiceLayouts.size(); ++i) {
+    if (i > 0) choiceTop += kChoiceGap;
+    const int blockH = _choiceLayouts[i].height;
+    const int choiceBot = choiceTop + blockH;
+    const bool visible = (blockH > vpH)
+                             ? (choiceBot > _scrollY && choiceTop < _scrollY + vpH)
+                             : (choiceTop >= _scrollY && choiceBot <= _scrollY + vpH);
+    if (visible) return true;
+    choiceTop = choiceBot;
+  }
+  return false;
+}
+
+bool StoryPlayer::isSelectedChoiceVisible(const dsn_device_info& dev) const {
+  if (!_choicesRevealed || _choiceLayouts.empty()) return false;
+  if (_selectedChoice < 0 || static_cast<size_t>(_selectedChoice) >= _choiceLayouts.size()) {
+    return false;
+  }
+  const int vpH = std::max(1, viewportBottom(dev) - viewportTop());
+  int choiceTop = _totalNarrativeH + _choiceMetrics.marginY;
+  for (int i = 0; i < _selectedChoice; ++i) {
+    choiceTop += _choiceLayouts[static_cast<size_t>(i)].height + kChoiceGap;
+  }
+  const int blockH = _choiceLayouts[static_cast<size_t>(_selectedChoice)].height;
+  const int choiceBot = choiceTop + blockH;
+  if (blockH > vpH) {
+    return (choiceBot > _scrollY && choiceTop < _scrollY + vpH);
+  }
+  return (choiceTop >= _scrollY && choiceBot <= _scrollY + vpH);
+}
+
 void StoryPlayer::showLoadingScreen(const dsn_device_info& dev, const std::string& storyBinPath,
                                     bool isResume) const {
   const int w = dev.width;
@@ -193,6 +279,7 @@ bool StoryPlayer::loadStory(const std::string& storyBinPath) {
   const uint32_t tSave0 = PerfLog::nowSec();
   const PerfCounters cSave0 = PerfLog::snapshot();
   bool restored = false;
+  _loadedFromSave = false;
   if (_saveStore.load(_fsOps)) {
     if (_saveStore.hasMainProgress()) {
       std::vector<uint8_t> snap;
@@ -207,6 +294,7 @@ bool StoryPlayer::loadStory(const std::string& storyBinPath) {
         }
         _runner.collectChoices(_choices);
         _storyEnded = _choices.empty();
+        _loadedFromSave = true;
         restored = true;
       }
     } else if (!_saveStore.checkpoints().empty()) {
@@ -225,7 +313,8 @@ bool StoryPlayer::loadStory(const std::string& storyBinPath) {
           _history.push_back(std::move(p));
           _wrappedHistory.emplace_back();
         }
-        applyTurn(/*markPreviousOld=*/false, cpTitle.empty() ? nullptr : &cpTitle);
+        const size_t added = applyTurn(/*markPreviousOld=*/false, cpTitle.empty() ? nullptr : &cpTitle);
+        _loadedFromSave = (added == 0);
         _needsSave = true;
         restored = true;
       }
@@ -657,14 +746,8 @@ void StoryPlayer::rebuildLayout(const dsn_device_info& dev) {
     // choice doesn't report a phantom scroll offset.
     if (choicesSum >= kChoiceGap) choicesSum -= kChoiceGap;
     _choiceMetrics.totalHeight = _choiceMetrics.marginY + choicesSum;
-    _totalContentH = _totalNarrativeH + _choiceMetrics.totalHeight;
-  } else if (_storyEnded) {
-    const int bodyH = dsn_line_height(DSN_FONT_BODY);
-    const int endBtnH = std::max(48, bodyH + 22);
-    _totalContentH = _totalNarrativeH + 16 + bodyH + 16 + endBtnH + 12;
-  } else {
-    _totalContentH = _totalNarrativeH;
   }
+  updateContentHeight(dev);
 
   const uint32_t dt = PerfLog::nowSec() - t0;
   const PerfCounters dc = PerfLog::snapshot() - c0;
@@ -814,11 +897,12 @@ void StoryPlayer::draw(const dsn_device_info& dev) {
   const int contentW = w - kMarginX * 2;
   const int lh = narrativeLineHeight();
 
-  const int maxScroll = std::max(0, _totalContentH - vpH);
+  const int maxScroll = maxScrollY(dev);
   _scrollY = std::max(0, std::min(_scrollY, maxScroll));
 
   _menuBtnRect = {w - kMarginX - 52, 0, 52 + kMarginX, 8 + barH};
   _endMenuBtnRect = {0, 0, 0, 0};
+  _inlineIndicatorRect = {0, 0, 0, 0};
   _choiceHitRects.assign(_choiceLayouts.size(), {0, 0, 0, 0});
   _choiceDrawY.assign(_choiceLayouts.size(), 0);
 
@@ -856,50 +940,85 @@ void StoryPlayer::draw(const dsn_device_info& dev) {
     }
   }
 
-  // Draw choices below narrative
-  int cy = vpTop + _totalNarrativeH + _choiceMetrics.marginY - _scrollY;
-  for (size_t i = 0; i < _choiceLayouts.size(); ++i) {
-    const ChoiceLayout& cl = _choiceLayouts[i];
-    const bool isSel = (static_cast<int>(i) == _selectedChoice);
-    _choiceDrawY[i] = cy;
-    if (cy + cl.height > vpTop && cy < vpBot) {
-      drawChoicePill(dev, i, cy, isSel, /*isPressed=*/false);
+  bool inlineIndicatorDrawn = false;
 
-      // Record clipped hit rectangle for touch selection
-      const int hitTop = std::max(vpTop, cy);
-      const int hitBot = std::min(vpBot, cy + cl.height);
-      if (hitBot > hitTop) {
-        _choiceHitRects[i] = {kMarginX, hitTop, contentW, hitBot - hitTop};
+  if (!_choicesRevealed) {
+    // Two-step choice reveal (matches native eenk InkDisplayManager::redraw):
+    // Keep choices hidden until the reader pages/taps past the end of the turn,
+    // showing a clean inline rule + down-chevron right below the last line.
+    if (!_choices.empty() || _storyEnded) {
+      const int sepY = vpTop + _totalNarrativeH + 12 - _scrollY;
+      const int triY = sepY + 10;
+      if (sepY >= vpTop && triY + 7 <= vpBot) {
+        dsn_fill(kMarginX, sepY, contentW, 2, DSN_BLACK);
+        drawDownTriangle(w / 2, triY);
+        inlineIndicatorDrawn = true;
+        _inlineIndicatorRect = {kMarginX, std::max(vpTop, sepY - 8), contentW,
+                                std::min(vpBot, triY + 24) - std::max(vpTop, sepY - 8)};
       }
     }
-    cy += cl.height + kChoiceGap;
-  }
-
-  if (_storyEnded && _choices.empty()) {
-    const int endY = vpTop + _totalNarrativeH + 16 - _scrollY;
-    if (endY + bodyH > vpTop && endY < vpBot) {
-      drawTextClamped(kMarginX, endY, contentW, bodyH, "-- The End --",
-                      DSN_FONT_BODY, DSN_ALIGN_CENTER, DSN_TEXT_BOLD);
+  } else {
+    // Draw revealed choices below narrative
+    int cy = vpTop + _totalNarrativeH + _choiceMetrics.marginY - _scrollY;
+    if (!_choiceLayouts.empty()) {
+      const int sepY = vpTop + _totalNarrativeH + 4 - _scrollY;
+      const int firstH = _choiceLayouts[0].height;
+      const bool firstVis = (firstH > vpH)
+                                ? (cy + firstH > vpTop && cy < vpBot)
+                                : (cy >= vpTop && cy + firstH <= vpBot);
+      if (firstVis && sepY >= vpTop && sepY + 2 <= vpBot) {
+        dsn_fill(kMarginX, sepY, contentW, 2, DSN_BLACK);
+      }
     }
-    const int endBtnH = std::max(48, bodyH + 22);
-    const int btnY = endY + bodyH + 16;
-    if (btnY + endBtnH > vpTop && btnY < vpBot) {
-      dsn_fill_round(kMarginX, btnY, contentW, endBtnH, DSN_BLACK, 8, DSN_CORNERS_ALL);
-      drawTextClamped(kMarginX + kChoicePadX, btnY, contentW - kChoicePadX * 2, endBtnH,
-                      "Story Menu", DSN_FONT_BODY, DSN_ALIGN_CENTER, DSN_TEXT_INVERTED);
-      const int hitTop = std::max(vpTop, btnY);
-      const int hitBot = std::min(vpBot, btnY + endBtnH);
-      if (hitBot > hitTop) {
-        _endMenuBtnRect = {kMarginX, hitTop, contentW, hitBot - hitTop};
+    for (size_t i = 0; i < _choiceLayouts.size(); ++i) {
+      const ChoiceLayout& cl = _choiceLayouts[i];
+      const bool isSel = (static_cast<int>(i) == _selectedChoice);
+      _choiceDrawY[i] = cy;
+      if (cy + cl.height > vpTop && cy < vpBot) {
+        drawChoicePill(dev, i, cy, isSel, /*isPressed=*/false);
+
+        // Record clipped hit rectangle for touch selection
+        const int hitTop = std::max(vpTop, cy);
+        const int hitBot = std::min(vpBot, cy + cl.height);
+        if (hitBot > hitTop) {
+          _choiceHitRects[i] = {kMarginX, hitTop, contentW, hitBot - hitTop};
+        }
+      }
+      cy += cl.height + kChoiceGap;
+    }
+
+    if (_storyEnded && _choices.empty()) {
+      const int endY = vpTop + _totalNarrativeH + 16 - _scrollY;
+      if (endY + bodyH > vpTop && endY < vpBot) {
+        drawTextClamped(kMarginX, endY, contentW, bodyH, "-- The End --",
+                        DSN_FONT_BODY, DSN_ALIGN_CENTER, DSN_TEXT_BOLD);
+      }
+      const int endBtnH = std::max(48, bodyH + 22);
+      const int btnY = endY + bodyH + 16;
+      if (btnY + endBtnH > vpTop && btnY < vpBot) {
+        dsn_fill_round(kMarginX, btnY, contentW, endBtnH, DSN_BLACK, 8, DSN_CORNERS_ALL);
+        drawTextClamped(kMarginX + kChoicePadX, btnY, contentW - kChoicePadX * 2, endBtnH,
+                        "Story Menu", DSN_FONT_BODY, DSN_ALIGN_CENTER, DSN_TEXT_INVERTED);
+        const int hitTop = std::max(vpTop, btnY);
+        const int hitBot = std::min(vpBot, btnY + endBtnH);
+        if (hitBot > hitTop) {
+          _endMenuBtnRect = {kMarginX, hitTop, contentW, hitBot - hitTop};
+        }
       }
     }
   }
 
-  // Lift clip and draw centered downward chevron when more content is below
-  // (matches native eenk firmware's bottom down-triangle indicator).
+  // Lift clip and draw centered bottom chevron whenever more content (or unrevealed
+  // choices) remains below and no inline chevron is already shown on screen.
   dsn_set_clip(0, 0, -1, -1);
-  if (_scrollY < maxScroll) {
+  const bool showBottomTri =
+      (_choicesRevealed && !isAllChoicesVisible(dev) && _scrollY < maxScroll) ||
+      (!_choicesRevealed && (!_choices.empty() || _storyEnded) && !inlineIndicatorDrawn);
+  if (showBottomTri) {
     drawDownTriangle(w / 2, vpBot + 9);
+  }
+
+  if (!_choicesRevealed || !isAnyChoiceVisible(dev)) {
     static const char kHintsMore[] = "Back\nNext Pg\nPrev\nNext";
     dsn_button_hints(kHintsMore, static_cast<int>(sizeof(kHintsMore) - 1));
   } else if (!_choices.empty()) {
@@ -915,22 +1034,92 @@ void StoryPlayer::draw(const dsn_device_info& dev) {
   dsn_refresh();
   const uint32_t dtTotal = PerfLog::nowSec() - t0;
 
-  PerfLog::logf("DRAW dt=%us(build=%us) scroll=%d/%d txt=%u bmp=%u(%uB) rd=%u(%uB)",
+  PerfLog::logf("DRAW dt=%us(build=%us) scroll=%d/%d rev=%d txt=%u bmp=%u(%uB) rd=%u(%uB)",
                 static_cast<unsigned>(dtTotal), static_cast<unsigned>(dtPreRefresh),
-                _scrollY, maxScroll,
+                _scrollY, maxScroll, _choicesRevealed ? 1 : 0,
                 static_cast<unsigned>(dc.textCalls),
                 static_cast<unsigned>(dc.bitmapCalls), static_cast<unsigned>(dc.bitmapBytes),
                 static_cast<unsigned>(dc.fsReadCalls), static_cast<unsigned>(dc.fsReadBytes));
   PerfLog::flush();
 }
 
-void StoryPlayer::pageForward(const dsn_device_info& dev) {
+void StoryPlayer::revealChoices(const dsn_device_info& dev) {
+  if (_choicesRevealed) return;
+  _choicesRevealed = true;
+  updateContentHeight(dev);
+
   const int vpH = std::max(1, viewportBottom(dev) - viewportTop());
-  const int maxScroll = std::max(0, _totalContentH - vpH);
+  const int maxScroll = maxScrollY(dev);
+  const int choicesH = _totalContentH - _totalNarrativeH;
+
+  // 1. All choices already fit below currently visible narrative: reveal in-place.
+  if (_scrollY <= _totalNarrativeH && _scrollY + vpH >= _totalContentH) {
+    return;
+  }
+
+  // 2. Tall choice list (> 1 screen): open cleanly at Choice 0 (_totalNarrativeH).
+  // 3. Normal choice list: scroll down just enough (bottom-pinned) without jumping backward.
+  int target = (choicesH > vpH)
+                   ? _totalNarrativeH
+                   : std::max(_scrollY, std::max(0, _totalContentH - vpH));
+  target = std::max(0, std::min(target, maxScroll));
+  if (target != _scrollY) {
+    _pageHistory.push(_scrollY);
+    _scrollY = target;
+  }
+}
+
+void StoryPlayer::scrollToChoices(const dsn_device_info& dev) {
+  if (!_choicesRevealed || _choices.empty()) return;
+  _pageHistory.clear();
+  const int vpH = std::max(1, viewportBottom(dev) - viewportTop());
+  const int maxScroll = maxScrollY(dev);
+  const int choicesH = _totalContentH - _totalNarrativeH;
+  if (choicesH <= vpH) {
+    _scrollY = std::max(0, std::min(maxScroll, _totalContentH - vpH));
+  } else {
+    _scrollY = std::max(0, std::min(maxScroll, _totalNarrativeH));
+    scrollToSelectedChoice(dev);
+  }
+}
+
+void StoryPlayer::scrollToSelectedChoice(const dsn_device_info& dev) {
+  if (!_choicesRevealed || _choiceLayouts.empty()) return;
+  if (_selectedChoice < 0 || static_cast<size_t>(_selectedChoice) >= _choiceLayouts.size()) return;
+  const int vpH = std::max(1, viewportBottom(dev) - viewportTop());
+  const int maxScroll = maxScrollY(dev);
+
+  int choiceTop = _totalNarrativeH + _choiceMetrics.marginY;
+  for (int i = 0; i < _selectedChoice; ++i) {
+    choiceTop += _choiceLayouts[static_cast<size_t>(i)].height + kChoiceGap;
+  }
+  const int selH = _choiceLayouts[static_cast<size_t>(_selectedChoice)].height;
+  const int choiceBot = choiceTop + selH;
+
+  if (choiceTop < _scrollY) {
+    _scrollY = (_selectedChoice == 0) ? _totalNarrativeH : choiceTop;
+  } else if (choiceBot > _scrollY + vpH) {
+    _scrollY = (selH > vpH) ? choiceTop : (choiceBot - vpH);
+  }
+  _scrollY = std::max(0, std::min(_scrollY, maxScroll));
+}
+
+void StoryPlayer::pageForward(const dsn_device_info& dev) {
+  if (!_choicesRevealed && (!_choices.empty() || _storyEnded)) {
+    if (isNarrativeEndReached(dev)) {
+      revealChoices(dev);
+      return;
+    }
+  } else if (isAllChoicesVisible(dev)) {
+    return;
+  }
+
+  const int vpH = std::max(1, viewportBottom(dev) - viewportTop());
+  const int maxScroll = maxScrollY(dev);
   if (_scrollY >= maxScroll) return;
 
   const int nextY = eenk::computeNextPageTop(
-      _scrollY, maxScroll, vpH, !_choices.empty(),
+      _scrollY, maxScroll, vpH, _choicesRevealed && !_choices.empty(),
       _lineMetrics, _lineOffsets, _choiceMetrics);
   if (nextY > _scrollY) {
     _pageHistory.push(_scrollY);
@@ -941,37 +1130,67 @@ void StoryPlayer::pageForward(const dsn_device_info& dev) {
 void StoryPlayer::pageBackward(const dsn_device_info& dev) {
   if (_scrollY <= 0) return;
   int prevY = 0;
-  if (_pageHistory.pop(prevY)) {
-    _scrollY = prevY;
-    return;
+  while (_pageHistory.pop(prevY)) {
+    const int maxScroll = maxScrollY(dev);
+    prevY = std::max(0, std::min(prevY, maxScroll));
+    if (prevY != _scrollY) {
+      _scrollY = prevY;
+      return;
+    }
   }
   const int vpH = std::max(1, viewportBottom(dev) - viewportTop());
   _scrollY = eenk::computePrevPageTop(
-      _scrollY, vpH, !_choices.empty(),
+      _scrollY, vpH, _choicesRevealed && !_choices.empty(),
       _lineMetrics, _lineOffsets, _choiceMetrics);
 }
 
-void StoryPlayer::scrollToLatestTurn(const dsn_device_info& dev) {
+void StoryPlayer::scrollToLatestTurn(const dsn_device_info& dev, bool showChoices) {
+  _choicesRevealed = showChoices;
+  updateContentHeight(dev);
   _pageHistory.clear();
+
   const int vpH = std::max(1, viewportBottom(dev) - viewportTop());
-  const int maxScroll = std::max(0, _totalContentH - vpH);
-  if (maxScroll <= 0) {
+  const int maxScroll = maxScrollY(dev);
+  if (_totalContentH <= vpH) {
     _scrollY = 0;
     return;
   }
 
-  int target = maxScroll;
+  // Locate start of the latest turn:
+  //   1. Turn separator if old history precedes the new turn
+  //   2. First non-old line (offset 0 when all lines are new, e.g. turn 0 or a
+  //      long turn that evicted all prior history)
+  //   3. Fallback to bottom-pinned if all lines are old (e.g. resumed save)
+  int turnStartY = -1;
   for (size_t i = 0; i < _lines.size(); ++i) {
     if (_lines[i].isSeparator) {
-      target = _lineOffsets[i];
+      turnStartY = _lineOffsets[i];
       break;
     }
   }
-  if (target > maxScroll) {
-    target = eenk::snapDownToLine(_lineOffsets, maxScroll);
-    if (target > _totalNarrativeH) target = maxScroll;
+  if (turnStartY < 0) {
+    for (size_t i = 0; i < _lines.size(); ++i) {
+      if (!_lines[i].isOld) {
+        turnStartY = _lineOffsets[i];
+        break;
+      }
+    }
   }
-  _scrollY = std::min(target, maxScroll);
+
+  const int bottomPinned = std::max(0, _totalContentH - vpH);
+  if (turnStartY < 0) {
+    _scrollY = std::min(maxScroll, bottomPinned);
+    return;
+  }
+
+  const int newContentH = _totalContentH - turnStartY;
+  if (newContentH > vpH) {
+    // Multi-page turn: open cleanly at the first line of the new turn.
+    _scrollY = std::min(maxScroll, turnStartY);
+  } else {
+    // Short turn: keep prior halftoned history visible above while bottom-pinning cleanly.
+    _scrollY = std::min(maxScroll, bottomPinned);
+  }
 }
 
 void StoryPlayer::selectChoice(const dsn_device_info& dev, size_t idx) {
@@ -1001,10 +1220,11 @@ void StoryPlayer::selectChoice(const dsn_device_info& dev, size_t idx) {
     recordCheckpoint(res.checkpointTitle);
   }
 
-  // 3. Advance story, incrementally lay out new paragraphs, and push frame to e-ink FIRST.
-  applyTurn(/*markPreviousOld=*/markOldInStep);
+  // 3. Advance story, lay out new paragraphs, hide choices until reader scrolls
+  //    past the new prose (matching native eenk), and push frame to e-ink FIRST.
+  const size_t newParas = applyTurn(/*markPreviousOld=*/markOldInStep);
   rebuildLayout(dev);
-  scrollToLatestTurn(dev);
+  scrollToLatestTurn(dev, /*showChoices=*/newParas == 0);
   draw(dev);
 
   // 4. Persist ENK3 save (main progress + any new checkpoints) silently after refresh.
@@ -1041,13 +1261,7 @@ bool StoryPlayer::restoreCheckpointByIndex(const dsn_device_info& dev, size_t cp
   const size_t addedParas =
       applyTurn(/*markPreviousOld=*/false, cpTitle.empty() ? nullptr : &cpTitle);
   rebuildLayout(dev);
-
-  if (addedParas > 0) {
-    scrollToLatestTurn(dev);
-  } else {
-    const int vpH = std::max(1, viewportBottom(dev) - viewportTop());
-    _scrollY = std::max(0, _totalContentH - vpH);
-  }
+  scrollToLatestTurn(dev, /*showChoices=*/addedParas == 0);
 
   saveProgress();
   PerfLog::logf("RESTORE_CP ok=1 idx=%u added_paras=%u hist=%u choices=%u cps=%u",
@@ -1430,6 +1644,7 @@ bool StoryPlayer::runStoryMenu(const dsn_device_info& dev) {
             _saveStore.clearAll(_fsOps);
             startFresh();
             rebuildLayout(dev);
+            scrollToLatestTurn(dev, /*showChoices=*/false);
             return false;
           }
           drawMenu();
@@ -1459,7 +1674,7 @@ bool StoryPlayer::run(const dsn_device_info& dev, const std::string& storyBinPat
   }
 
   rebuildLayout(dev);
-  scrollToLatestTurn(dev);
+  scrollToLatestTurn(dev, /*showChoices=*/_loadedFromSave);
   draw(dev);
   if (_needsSave) {
     saveProgress();
@@ -1478,10 +1693,6 @@ bool StoryPlayer::run(const dsn_device_info& dev, const std::string& storyBinPat
       PerfLog::flush();
       return true;
     }
-
-    const int vpH = std::max(1, viewportBottom(dev) - viewportTop());
-    const int maxScroll = std::max(0, _totalContentH - vpH);
-    const bool atBottom = (_scrollY >= maxScroll);
 
     if (type == DSN_EV_CONFIRM && held) {
       if (runStoryMenu(dev)) return true;
@@ -1508,13 +1719,16 @@ bool StoryPlayer::run(const dsn_device_info& dev, const std::string& storyBinPat
         break;
 
       case DSN_EV_PREV:
-        if (sideways || !atBottom || _choices.empty()) {
-          pageBackward(dev);
-          draw(dev);
-        } else if (_selectedChoice > 0) {
+        if (_choicesRevealed && !sideways && !_choices.empty() &&
+            _selectedChoice > 0 && isAnyChoiceVisible(dev)) {
           const int prevSel = _selectedChoice;
           --_selectedChoice;
-          updateChoiceHighlight(dev, prevSel, _selectedChoice);
+          if (isSelectedChoiceVisible(dev)) {
+            updateChoiceHighlight(dev, prevSel, _selectedChoice);
+          } else {
+            scrollToSelectedChoice(dev);
+            draw(dev);
+          }
         } else {
           pageBackward(dev);
           draw(dev);
@@ -1522,22 +1736,42 @@ bool StoryPlayer::run(const dsn_device_info& dev, const std::string& storyBinPat
         break;
 
       case DSN_EV_NEXT:
-        if (sideways || !atBottom || _choices.empty()) {
+        if (!_choicesRevealed) {
+          pageForward(dev);
+          draw(dev);
+        } else if (sideways || _choices.empty() || !isAnyChoiceVisible(dev)) {
           pageForward(dev);
           draw(dev);
         } else if (_selectedChoice + 1 < static_cast<int>(_choices.size())) {
           const int prevSel = _selectedChoice;
           ++_selectedChoice;
-          updateChoiceHighlight(dev, prevSel, _selectedChoice);
+          if (isSelectedChoiceVisible(dev)) {
+            updateChoiceHighlight(dev, prevSel, _selectedChoice);
+          } else {
+            scrollToSelectedChoice(dev);
+            draw(dev);
+          }
+        } else if (!isAllChoicesVisible(dev)) {
+          pageForward(dev);
+          draw(dev);
         }
         break;
 
       case DSN_EV_CONFIRM:
-        if (!atBottom) {
+        if (!_choicesRevealed) {
           pageForward(dev);
           draw(dev);
         } else if (!_choices.empty()) {
-          selectChoice(dev, static_cast<size_t>(_selectedChoice));
+          if (!isSelectedChoiceVisible(dev)) {
+            // Jump back to choices cleanly without activating an off-screen option.
+            scrollToChoices(dev);
+            draw(dev);
+          } else {
+            selectChoice(dev, static_cast<size_t>(_selectedChoice));
+          }
+        } else if (!isAllChoicesVisible(dev)) {
+          pageForward(dev);
+          draw(dev);
         } else {
           if (runStoryMenu(dev)) return true;
           draw(dev);
@@ -1554,7 +1788,8 @@ bool StoryPlayer::run(const dsn_device_info& dev, const std::string& storyBinPat
         const int ty = static_cast<int>(DSN_EV_Y(ev));
 
         if (hitContains(tx, ty, _menuBtnRect.x, _menuBtnRect.y, _menuBtnRect.w, _menuBtnRect.h) ||
-            hitContains(tx, ty, _endMenuBtnRect.x, _endMenuBtnRect.y, _endMenuBtnRect.w, _endMenuBtnRect.h)) {
+            (_choicesRevealed &&
+             hitContains(tx, ty, _endMenuBtnRect.x, _endMenuBtnRect.y, _endMenuBtnRect.w, _endMenuBtnRect.h))) {
           if (runStoryMenu(dev)) return true;
           draw(dev);
           if (_needsSave) {
@@ -1565,37 +1800,46 @@ bool StoryPlayer::run(const dsn_device_info& dev, const std::string& storyBinPat
           break;
         }
 
-        // Check visible choices first
-        bool picked = false;
-        for (size_t i = 0; i < _choiceHitRects.size(); ++i) {
-          const RectHit& r = _choiceHitRects[i];
-          if (hitContains(tx, ty, r.x, r.y, r.w, r.h)) {
-            selectChoice(dev, i);
-            picked = true;
-            break;
+        // Revealed choices take priority on tap.
+        if (_choicesRevealed) {
+          bool picked = false;
+          for (size_t i = 0; i < _choiceHitRects.size(); ++i) {
+            const RectHit& r = _choiceHitRects[i];
+            if (hitContains(tx, ty, r.x, r.y, r.w, r.h)) {
+              selectChoice(dev, i);
+              picked = true;
+              break;
+            }
           }
+          if (picked) break;
+        } else if (hitContains(tx, ty, _inlineIndicatorRect.x, _inlineIndicatorRect.y,
+                               _inlineIndicatorRect.w, _inlineIndicatorRect.h)) {
+          pageForward(dev);
+          draw(dev);
+          break;
         }
-        if (picked) break;
 
-        // Tapping the bottom chevron strip always pages forward when more content is below.
+        // Tapping the bottom chevron strip always pages forward / reveals choices.
         const int vpBot = viewportBottom(dev);
         const int bottomLimit = static_cast<int>(dev.height) - static_cast<int>(dev.hint_height);
         if (ty >= vpBot && ty < bottomLimit) {
-          if (_scrollY < maxScroll) {
+          if (!_choicesRevealed || !isAllChoicesVisible(dev)) {
             pageForward(dev);
             draw(dev);
           }
           break;
         }
 
-        // Tap left third = previous page; tap right two-thirds = next page
+        // Reading viewport tap: left third = previous page (if scrollable up),
+        // right two-thirds (or anywhere when at scroll top with choices hidden) = next / reveal.
         if (ty >= viewportTop() && ty < vpBot) {
-          if (tx < static_cast<int>(dev.width) / 3) {
+          if (tx < static_cast<int>(dev.width) / 3 && _scrollY > 0) {
             pageBackward(dev);
-          } else {
+            draw(dev);
+          } else if (!_choicesRevealed || !isAllChoicesVisible(dev)) {
             pageForward(dev);
+            draw(dev);
           }
-          draw(dev);
         }
         break;
       }

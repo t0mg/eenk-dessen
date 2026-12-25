@@ -39,6 +39,10 @@ class EpdFontFace {
   int advanceY() const { return _advanceY; }
   int ascender() const { return _ascender; }
   int descender() const { return _descender; }
+  int asciiMaxTop() const { return _asciiMaxTop; }
+  int asciiMinBot() const { return _asciiMinBot; }
+  int allMaxTop() const { return _allMaxTop; }
+  int allMinBot() const { return _allMinBot; }
 
   const Glyph* findGlyph(uint32_t cp) const;
   const uint8_t* bitmapData() const { return _bitmap1b.data(); }
@@ -58,6 +62,10 @@ class EpdFontFace {
   int _advanceY = 24;
   int _ascender = 18;
   int _descender = -6;
+  int _asciiMaxTop = 0;
+  int _asciiMinBot = 0;
+  int _allMaxTop = 0;
+  int _allMinBot = 0;
 };
 
 // A 4-variant .epdfont family (Regular, Bold, Italic, BoldItalic) with
