@@ -327,10 +327,8 @@ void StoryLibrary::draw(const dsn_device_info& dev, int selected, int pageOffset
   dsn_clear();
 
   // Top bar (dessen screen standard): back arrow (exit to launcher on touch),
-  // bold title, story/page counter, Settings menu icon (≡), solid black rule.
+  // bold title, story/page counter, battery widget, Settings menu icon (≡), solid black rule.
   neu::drawBackArrow(neu::kGutter, 8, barH);
-  drawTextClamped(neu::kGutter + 32, 8, w - neu::kGutter * 2 - 176, barH, "eenk",
-                  DSN_FONT_BODY, DSN_ALIGN_LEFT, DSN_TEXT_BOLD);
 
   const int perPage = rowsPerPage(dev);
   const int totalPages = _entries.empty()
@@ -346,9 +344,15 @@ void StoryLibrary::draw(const dsn_device_info& dev, int selected, int pageOffset
                   _entries.size() == 1 ? "story" : "stories");
   }
   const int menuIconX = w - neu::kGutter - 22;
-  drawTextClamped(menuIconX - 118, 8, 104, barH, rightBuf,
-                  DSN_FONT_SMALL, DSN_ALIGN_RIGHT, 0);
   neu::drawMenuIcon(menuIconX, 8, barH);
+  const int battW = neu::drawBatteryWidget(menuIconX - 14, 8, barH, /*inverted=*/false);
+  const int countRightX = menuIconX - 14 - (battW > 0 ? battW + 14 : 0);
+  const int countW = 84;
+  drawTextClamped(countRightX - countW, 8, countW, barH, rightBuf,
+                  DSN_FONT_SMALL, DSN_ALIGN_RIGHT, 0);
+  const int titleMaxW = std::max(60, (countRightX - countW - 8) - (neu::kGutter + 32));
+  drawTextClamped(neu::kGutter + 32, 8, titleMaxW, barH, "eenk",
+                  DSN_FONT_BODY, DSN_ALIGN_LEFT, DSN_TEXT_BOLD);
   dsn_line(neu::kGutter, 8 + barH, w - neu::kGutter, 8 + barH, 1, DSN_BLACK);
 
   const int contentTop = 8 + barH + 16;
@@ -467,7 +471,9 @@ int StoryLibrary::run(const dsn_device_info& dev, AppSettings& settings, int ini
 
     // Long-press Confirm or tapping top-right ≡ opens the centered halftoned Settings modal.
     if (type == DSN_EV_CONFIRM && held) {
+      const int barH = dsn_line_height(DSN_FONT_BODY) + 16;
       neu::ModalBounds bounds{};
+      bounds.topBarH = 8 + barH + 1;  // Keep Library top bar + battery crisp above halftone
       runSettingsModal(dev, settings, bounds);
       draw(dev, selected, pageOffset);
       continue;
@@ -480,6 +486,7 @@ int StoryLibrary::run(const dsn_device_info& dev, AppSettings& settings, int ini
       const int barH = bodyH + 16;
       if (ty < 8 + barH + 8 && tx >= static_cast<int>(dev.width) - neu::kGutter - 52) {
         neu::ModalBounds bounds{};
+        bounds.topBarH = 8 + barH + 1;
         runSettingsModal(dev, settings, bounds);
         draw(dev, selected, pageOffset);
         continue;

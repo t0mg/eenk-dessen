@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -133,19 +134,76 @@ inline void drawSaveIcon(int x, int y, int color = DSN_BLACK) {
              14, 14, DSN_BITMAP_BW, DSN_BITMAP_CENTER, color, 0);
 }
 
+// Neubrutalist battery widget matching eenk's BatteryWidget (solid body + nub,
+// right-side depletion cutout, and "%d%%" / "CHRG %d%%" label to its left).
+// Right-aligned to `rightX` and vertically centered in [barY, barY + barH).
+// Returns total horizontal pixels consumed (0 if dsn_battery() is unavailable).
+inline int drawBatteryWidget(int rightX, int barY, int barH, bool inverted = false) {
+  const int raw = dsn_battery();
+  if (raw < 0) return 0;
+
+  int pct = raw & 0xFF;
+  if (pct > 100) pct = 100;
+  const int pwr = (raw >> 8) & 0xFF;
+  const bool charging = (pwr == DSN_PWR_CHARGING || pwr == DSN_PWR_EXTERNAL);
+
+  constexpr int kBodyW = 28;
+  constexpr int kBodyH = 14;
+  constexpr int kStemW = 3;
+  constexpr int kPad = 2;
+  constexpr int kIconW = kBodyW + kStemW;
+  constexpr int kGap = 6;
+
+  const int fg = inverted ? DSN_WHITE : DSN_BLACK;
+  const int bg = inverted ? DSN_BLACK : DSN_WHITE;
+  const int iconX = rightX - kIconW;
+  const int iconY = barY + (barH - kBodyH) / 2;
+
+  // Solid battery shell + positive terminal nub.
+  dsn_fill(iconX, iconY, kBodyW, kBodyH, fg);
+  dsn_fill(iconX + kBodyW, iconY + 4, kStemW, kBodyH - 8, fg);
+
+  // Depleted cutout from right edge inward.
+  const int innerW = kBodyW - kPad * 2;
+  const int deplW = (innerW * (100 - pct)) / 100;
+  if (deplW > 0) {
+    dsn_fill(iconX + kBodyW - kPad - deplW, iconY + kPad, deplW, kBodyH - kPad * 2, bg);
+  }
+
+  char label[24];
+  int len = 0;
+  if (charging) {
+    len = std::snprintf(label, sizeof(label), "CHRG %d%%", pct);
+  } else {
+    len = std::snprintf(label, sizeof(label), "%d%%", pct);
+  }
+  if (len <= 0) return kIconW;
+
+  const int textFlags = DSN_TEXT_BOLD | (inverted ? DSN_TEXT_INVERTED : 0);
+  const int measuredW = static_cast<int>(dsn_measure_text(label, len, DSN_FONT_SMALL, textFlags) >> 16);
+  const int labelW = std::max(measuredW + 6, 36);
+  const int smallH = dsn_line_height(DSN_FONT_SMALL);
+  const int labelX = iconX - kGap - labelW;
+  dsn_text_box(labelX, barY + (barH - smallH) / 2, labelW, smallH,
+               label, len, DSN_FONT_SMALL, DSN_ALIGN_RIGHT, 1, textFlags);
+
+  return kIconW + kGap + labelW;
+}
+
 // 50% white 2x2 halftone washout over the live framebuffer (matches eenk's
 // GfxRenderer::fillHalftoneRect(..., false) and works identically on both
 // desktop DisplayTarget and CrossPoint GfxRendererTarget via DSN_WHITE bitmap).
-inline void drawHalftoneBackdrop(int w, int h) {
-  if (w <= 0 || h <= 0) return;
+inline void drawHalftoneBackdrop(int w, int h, int startY = 0) {
+  if (w <= 0 || h <= startY) return;
+  if (startY < 0) startY = 0;
   constexpr int kStripH = 32;  // Multiple of 4 so pattern aligns seamlessly across strips
   const int stride = (w + 7) / 8;
   std::vector<uint8_t> strip(static_cast<size_t>(stride) * kStripH);
   for (int r = 0; r < kStripH; ++r) {
-    const uint8_t pat = ((r % 4) < 2) ? 0xCCu : 0x33u;
+    const uint8_t pat = (((startY + r) % 4) < 2) ? 0xCCu : 0x33u;
     std::memset(strip.data() + r * stride, pat, static_cast<size_t>(stride));
   }
-  for (int y = 0; y < h; y += kStripH) {
+  for (int y = startY; y < h; y += kStripH) {
     const int sh = std::min(kStripH, h - y);
     dsn_bitmap(0, y, w, sh, strip.data(), sh * stride, w, sh,
                DSN_BITMAP_BW, DSN_BITMAP_CENTER, DSN_WHITE, 0);
@@ -159,6 +217,8 @@ inline void drawHalftoneBackdrop(int w, int h) {
 struct ModalBounds {
   int minW = 0;
   int minH = 0;
+  int topBarH = 0;                  // Reserved crisp top status bar height
+  const char* topBarTitle = nullptr; // If non-null, draw black eenk status bar + battery at y=0
   bool halftoneDrawn = false;
 };
 
@@ -180,7 +240,24 @@ struct ModalRect {
 inline void ensureHalftoneBackdrop(ModalBounds& bounds, int w, int h) {
   if (!bounds.halftoneDrawn) {
     dsn_set_clip(0, 0, -1, -1);
-    drawHalftoneBackdrop(w, h);
+    if (bounds.topBarTitle != nullptr) {
+      const int bodyH = dsn_line_height(DSN_FONT_BODY);
+      const int barH = bodyH + 16;
+      const int topH = std::max(bounds.topBarH, 8 + barH + 1);
+      bounds.topBarH = topH;
+      // Crisp solid black eenk menu status bar with title (left) and battery (right).
+      dsn_fill(0, 0, w, topH, DSN_BLACK);
+      const int battW = drawBatteryWidget(w - kGutter, 0, topH, /*inverted=*/true);
+      const int titleMaxW = std::max(40, w - kGutter * 2 - battW - (battW > 0 ? 12 : 0));
+      const int tlen = std::min(199, static_cast<int>(std::strlen(bounds.topBarTitle)));
+      if (tlen > 0) {
+        dsn_text_box(kGutter, 0, titleMaxW, topH, bounds.topBarTitle, tlen,
+                     DSN_FONT_BODY, DSN_ALIGN_LEFT, 1, DSN_TEXT_BOLD | DSN_TEXT_INVERTED);
+      }
+      drawHalftoneBackdrop(w, h, topH);
+    } else {
+      drawHalftoneBackdrop(w, h, bounds.topBarH);
+    }
     bounds.halftoneDrawn = true;
   }
 }
@@ -215,8 +292,10 @@ inline ModalRect drawCenteredModalFrame(const dsn_device_info& dev, int baseW, i
 
   ensureHalftoneBackdrop(bounds, dev.width, dev.height);
 
+  const int areaTop = bounds.topBarH;
+  const int areaH = std::max(hdrH + 80, availH - areaTop);
   const int maxW = std::max(200, (w - kGutter * 2 - kModalShadow) & ~1);
-  const int maxH = std::max(hdrH + 64, (availH - 24 - kModalShadow) & ~1);
+  const int maxH = std::max(hdrH + 64, (areaH - 24 - kModalShadow) & ~1);
 
   int dlgW = roundUpEven(std::max(baseW, bounds.minW));
   if (dlgW > maxW) dlgW = maxW;
@@ -232,7 +311,7 @@ inline ModalRect drawCenteredModalFrame(const dsn_device_info& dev, int baseW, i
   r.w = dlgW;
   r.h = dlgH;
   r.x = (w - dlgW - kModalShadow) / 2;
-  r.y = std::max(8, (availH - dlgH - kModalShadow) / 2);
+  r.y = areaTop + std::max(8, (areaH - dlgH - kModalShadow) / 2);
   r.hdrH = hdrH;
   r.innerX = r.x + kModalBorder;
   r.innerY = r.y + hdrH + kHeaderGap;

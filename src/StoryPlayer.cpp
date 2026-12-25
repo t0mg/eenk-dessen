@@ -1608,7 +1608,11 @@ bool StoryPlayer::runStoryMenu(const dsn_device_info& dev) {
 
   // Monotone bounds shared across Story Menu -> Rewind to... / Settings / Confirm
   // so the centered modal never shrinks back over the halftoned story screen.
+  // Top status bar shows the story title and battery widget while the menu is open.
+  const std::string menuHeaderTitle = _meta.title[0] ? std::string(_meta.title) : std::string("eenk");
   neu::ModalBounds bounds{};
+  bounds.topBarH = 8 + (bodyH + 16) + 1;
+  bounds.topBarTitle = menuHeaderTitle.c_str();
   neu::ModalRect modal{};
   bool fontChanged = false;
 

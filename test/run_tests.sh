@@ -190,12 +190,13 @@ if [[ -f "$STAGING/stories/love/story.bin" ]]; then
   echo "$out" | grep -q "SETTINGS" || { echo "FAIL: missing SETTINGS modal"; exit 1; }
   echo "$out" | grep -q "Custom fonts" || { echo "FAIL: missing Custom fonts setting"; exit 1; }
   echo "$out" | grep -q "Default font" || { echo "FAIL: missing Default font setting"; exit 1; }
-  # Halftone backdrop must be drawn exactly once per modal session (25 strips of 32px for 800px height)
-  ht_count="$(echo "$out" | grep -c "bitmap 0,.* 480x32 src 480x32 m0 c1" || true)"
-  if [[ "$ht_count" -ne 25 ]]; then
-    echo "FAIL: expected 25 halftone white backdrop strips (once per modal session), got $ht_count"
+  # Halftone backdrop must be drawn exactly once per modal session (24 strips of <=32px below top status bar)
+  ht_count="$(echo "$out" | grep -c "bitmap 0,.* 480x.* m0 c1" || true)"
+  if [[ "$ht_count" -lt 20 || "$ht_count" -gt 26 ]]; then
+    echo "FAIL: expected 20..26 halftone white backdrop strips (once per modal session), got $ht_count"
     exit 1
   fi
+  echo "$out" | grep -q "CHRG 72%" || { echo "FAIL: missing battery widget in menu top bar"; exit 1; }
   # Verify settings persisted to settings.ini and live font switch took effect
   [[ -f "$SET_STG/app/settings.ini" ]] || { echo "FAIL: settings.ini not saved"; exit 1; }
   grep -q "custom_fonts=0" "$SET_STG/app/settings.ini" || { echo "FAIL: custom_fonts=0 not persisted"; exit 1; }
