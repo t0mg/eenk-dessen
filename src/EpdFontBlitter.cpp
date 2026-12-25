@@ -281,6 +281,18 @@ bool EpdFontFamilyBlitter::loadFamily(const char* storyDir, const char* fontStem
   }
   _lineHeight = std::max(16, effAdvY);
   _ascender = std::max(12, effAsc);
+
+  // Measure representative cap height from 'H' / 'M' / 'A' so choice-row
+  // vertical centering and selection-arrow alignment are exact for any font.
+  int capH = 0;
+  for (uint32_t cp : {'H', 'M', 'A', 'X'}) {
+    if (const auto* g = _faces[0].findGlyph(cp); g && g->top > 0) {
+      capH = g->top;
+      break;
+    }
+  }
+  if (capH <= 0) capH = std::max(10, (_ascender * 3) / 4);
+  _capHeight = capH;
   return true;
 }
 

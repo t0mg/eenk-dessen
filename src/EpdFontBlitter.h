@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -85,6 +86,10 @@ class EpdFontFamilyBlitter {
   const std::string& loadedName() const { return _loadedName; }
   int lineHeight() const { return _lineHeight; }
   int ascender() const { return _ascender; }
+  // Vertical offsets within a rendered line strip (matching drawRuns' baselineY = _ascender + 1):
+  int baselineOffset() const { return _ascender + 1; }
+  int capTopOffset() const { return std::max(0, (_ascender + 1) - _capHeight); }
+  int capCenterOffset() const { return (_ascender + 1) - (_capHeight / 2); }
   size_t totalMemoryBytes() const;
 
   // Measure the pixel width of a single UTF-8 string in `style`.
@@ -127,6 +132,7 @@ class EpdFontFamilyBlitter {
   std::string _loadedName;
   int _lineHeight = 28;
   int _ascender = 20;
+  int _capHeight = 16;
   std::vector<uint8_t> _lineCanvas;
 };
 

@@ -178,25 +178,28 @@ void StoryPlayer::showLoadingScreen(const dsn_device_info& dev, const std::strin
   const int smallH = dsn_line_height(DSN_FONT_SMALL);
 
   const std::string title = probeStoryTitle(storyBinPath);
-  const int cardW = std::min(w - kMarginX * 2 - 8, 380);
-  const int topH = bodyH + 28;
-  const int botH = smallH + 22;
-  const int cardH = topH + botH;
-  const int cardX = (w - cardW) / 2;
-  const int cardY = (h - cardH) / 2;
+  constexpr int kBorder = 4;
+  constexpr int kShadow = 8;
+  const int cardW = std::min(w - kMarginX * 2 - kShadow, 380);
+  const int hdrH = bodyH + 24;
+  const int botH = smallH + 28;
+  const int cardH = hdrH + botH + kBorder;
+  const int cardX = (w - cardW - kShadow) / 2;
+  const int cardY = (h - cardH - kShadow) / 2;
 
   dsn_set_clip(0, 0, -1, -1);
   dsn_back_button(0, 0, 0, 0);
   dsn_clear();
 
-  // Sharp neubrutalist loading box (hard drop shadow + inverted status band).
-  neu::drawBox(cardX, cardY, cardW, cardH, /*borderW=*/4, /*shadowOff=*/8);
-  drawTextClamped(cardX + 16, cardY + 4, cardW - 32, topH - 4, title,
-                  DSN_FONT_BODY, DSN_ALIGN_CENTER, DSN_TEXT_BOLD);
-  dsn_fill(cardX + 4, cardY + topH, cardW - 8, botH - 4, DSN_BLACK);
-  drawTextClamped(cardX + 16, cardY + topH, cardW - 32, botH - 4,
+  // Neubrutalist modal matching eenk goldens: solid black header band with white
+  // title, and black text on white content area below.
+  neu::drawBox(cardX, cardY, cardW, cardH, kBorder, kShadow);
+  dsn_fill(cardX, cardY, cardW, hdrH, DSN_BLACK);
+  drawTextClamped(cardX + 16, cardY, cardW - 32, hdrH, title,
+                  DSN_FONT_BODY, DSN_ALIGN_CENTER, DSN_TEXT_BOLD | DSN_TEXT_INVERTED);
+  drawTextClamped(cardX + 16, cardY + hdrH, cardW - 32, botH,
                   isResume ? "Resuming story..." : "Loading story...",
-                  DSN_FONT_SMALL, DSN_ALIGN_CENTER, DSN_TEXT_BOLD | DSN_TEXT_INVERTED);
+                  DSN_FONT_SMALL, DSN_ALIGN_CENTER, 0);
   dsn_refresh();
 }
 
@@ -792,11 +795,25 @@ void StoryPlayer::drawChoicePill(const dsn_device_info& dev, size_t idx, int cy,
 
   const int textColor = filledBlack ? DSN_WHITE : DSN_BLACK;
   const int textFlags = filledBlack ? DSN_TEXT_INVERTED : 0;
-  const int textTotalH = static_cast<int>(cl.lines.size()) * lh;
-  int ly = cy + std::max(kChoicePadY, (cl.height - textTotalH) / 2);
+  int ly = cy;
+  int arrowCenterY = cy + cl.height / 2;
+  if (_font.isLoaded() && !cl.lines.empty()) {
+    // Center the actual cap-to-baseline ink span inside the choice row so fonts
+    // with differing ascender padding (e.g. SpecialElite vs Quantico) align identically.
+    const int inkTopOff = _font.capTopOffset();
+    const int inkBotOff =
+        static_cast<int>(cl.lines.size() - 1) * lh + _font.baselineOffset();
+    const int visualSpan = std::max(1, inkBotOff - inkTopOff);
+    ly = cy + (cl.height - visualSpan) / 2 - inkTopOff;
+    arrowCenterY = ly + _font.capCenterOffset();
+  } else {
+    const int textTotalH = static_cast<int>(cl.lines.size()) * lh;
+    ly = cy + std::max(kChoicePadY, (cl.height - textTotalH) / 2);
+    arrowCenterY = ly + lh / 2;
+  }
 
   if (filledBlack || isPressed) {
-    neu::drawRightTriangle(kMarginX + 4, ly + lh / 2, textColor);
+    neu::drawRightTriangle(kMarginX + 4, arrowCenterY, textColor);
   }
 
   const int textX = kMarginX + kChoiceIndicatorW;
