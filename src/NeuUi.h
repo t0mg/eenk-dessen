@@ -302,10 +302,10 @@ inline ModalRect drawCenteredModalFrame(const dsn_device_info& dev, int baseW, i
 
   int dlgW = roundUpEven(std::max(baseW, bounds.minW));
   if (dlgW > maxW) dlgW = maxW;
-  // 8px white gap below the black title bar (and matching bottom padding) keeps
-  // selected rows cleanly framed without a thin hairline.
-  constexpr int kHeaderGap = 8;
-  constexpr int kFooterGap = 8;
+  // 4px white gap below the black title bar (and matching bottom padding) keeps
+  // selected rows cleanly framed inside the modal border.
+  constexpr int kHeaderGap = 4;
+  constexpr int kFooterGap = 4;
   int dlgH = roundUpEven(std::max(hdrH + kHeaderGap + contentH + kFooterGap + kModalBorder, bounds.minH));
   if (dlgH > maxH) dlgH = maxH;
 
