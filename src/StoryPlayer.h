@@ -48,7 +48,7 @@ class StoryPlayer {
   };
 
   void showLoadingScreen(const dsn_device_info& dev, const std::string& storyBinPath,
-                         bool isResume) const;
+                         bool isResume);
   bool loadStory(const std::string& storyBinPath);
   void startFresh();
   size_t applyTurn(bool markPreviousOld, const std::string* skipCheckpointTitle = nullptr);

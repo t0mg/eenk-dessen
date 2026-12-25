@@ -17,8 +17,6 @@ bool MediaRenderer::loadForStory(const char* storyBinPath) {
   if (!storyBinPath || !storyBinPath[0]) return false;
 
   std::string mp = eenk::mediaPathForStory(storyBinPath);
-  if (!fileExists(mp.c_str())) return false;
-
   DessenFileReader reader(mp);
   if (!_index.load(reader)) {
     _index.clear();
@@ -28,9 +26,48 @@ bool MediaRenderer::loadForStory(const char* storyBinPath) {
   return true;
 }
 
+bool MediaRenderer::isLoadedFor(const char* storyBinPath) const {
+  if (!isLoaded() || !storyBinPath || !storyBinPath[0]) return false;
+  return _mediaPath == eenk::mediaPathForStory(storyBinPath);
+}
+
 void MediaRenderer::unload() {
   _mediaPath.clear();
   _index.clear();
+}
+
+bool MediaRenderer::drawCover(int screenW, int screenH) const {
+  if (!isLoaded() || screenW <= 0 || screenH <= 0) return false;
+  eenk::ImageMeta meta{};
+  if (!_index.lookup("@cover", meta)) return false;
+  if (meta.width == 0 || meta.height == 0 || meta.size == 0) return false;
+
+  const size_t rowBytes = (static_cast<size_t>(meta.width) + 7u) / 8u;
+  const size_t expectedBytes = rowBytes * static_cast<size_t>(meta.height);
+  if (expectedBytes == 0 || expectedBytes > meta.size || expectedBytes > 128u * 1024u) {
+    return false;
+  }
+
+  std::vector<uint8_t> buf(expectedBytes);
+  const int plen = static_cast<int>(_mediaPath.size());
+  size_t done = 0;
+  while (done < expectedBytes) {
+    const int want = static_cast<int>(std::min<size_t>(65536u, expectedBytes - done));
+    const int got = dsn_fs_read_at(_mediaPath.c_str(), plen,
+                                   meta.offset + static_cast<uint32_t>(done),
+                                   buf.data() + done, want);
+    PerfLog::counters().fsReadCalls++;
+    if (got > 0) PerfLog::counters().fsReadBytes += static_cast<uint32_t>(got);
+    if (got <= 0) return false;
+    done += static_cast<size_t>(got);
+  }
+
+  dsn_bitmap(0, 0, screenW, screenH, buf.data(), static_cast<int>(buf.size()),
+             static_cast<int>(meta.width), static_cast<int>(meta.height),
+             DSN_BITMAP_MASK, DSN_BITMAP_CENTER, DSN_BLACK, 0);
+  PerfLog::counters().bitmapCalls++;
+  PerfLog::counters().bitmapBytes += static_cast<uint32_t>(buf.size());
+  return true;
 }
 
 void MediaRenderer::draw(const char* imagePath, int x, int y, int maxWidth,

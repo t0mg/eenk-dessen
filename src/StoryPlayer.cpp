@@ -171,11 +171,36 @@ bool StoryPlayer::isSelectedChoiceVisible(const dsn_device_info& dev) const {
 }
 
 void StoryPlayer::showLoadingScreen(const dsn_device_info& dev, const std::string& storyBinPath,
-                                    bool isResume) const {
+                                    bool isResume) {
   const int w = dev.width;
   const int h = dev.height;
   const int bodyH = dsn_line_height(DSN_FONT_BODY);
   const int smallH = dsn_line_height(DSN_FONT_SMALL);
+
+  dsn_set_clip(0, 0, -1, -1);
+  dsn_back_button(0, 0, 0, 0);
+  dsn_clear();
+
+  // If the story bundles a full-screen `@cover` in its ENKM .media sidecar,
+  // showcase it during story loading with a discrete white-on-black status tab.
+  _media.loadForStory(storyBinPath.c_str());
+  if (_media.drawCover(w, h)) {
+    const char* label = isResume ? "Resuming..." : "Loading...";
+    const int labelLen = static_cast<int>(std::strlen(label));
+    const int textW = measureNativeWidth(label, labelLen, DSN_FONT_SMALL, DSN_TEXT_BOLD);
+    const int badgeW = std::min(w - 24, std::max(110, textW + 36));
+    const int badgeH = smallH + 10;
+    const int badgeX = (w - badgeW) / 2;
+    const int badgeY = h - badgeH;
+
+    // 2px white frame on top & sides separates the black tab on dark covers.
+    dsn_fill(badgeX - 2, badgeY - 2, badgeW + 4, badgeH + 2, DSN_WHITE);
+    dsn_fill(badgeX, badgeY, badgeW, badgeH, DSN_BLACK);
+    drawTextClamped(badgeX + 10, badgeY, badgeW - 20, badgeH, label,
+                    DSN_FONT_SMALL, DSN_ALIGN_CENTER, DSN_TEXT_BOLD | DSN_TEXT_INVERTED);
+    dsn_refresh();
+    return;
+  }
 
   const std::string title = probeStoryTitle(storyBinPath);
   constexpr int kBorder = 4;
@@ -186,10 +211,6 @@ void StoryPlayer::showLoadingScreen(const dsn_device_info& dev, const std::strin
   const int cardH = hdrH + botH + kBorder;
   const int cardX = (w - cardW - kShadow) / 2;
   const int cardY = (h - cardH - kShadow) / 2;
-
-  dsn_set_clip(0, 0, -1, -1);
-  dsn_back_button(0, 0, 0, 0);
-  dsn_clear();
 
   // Neubrutalist modal matching eenk goldens: solid black header band with white
   // title, and black text on white content area below.
@@ -239,9 +260,11 @@ bool StoryPlayer::loadStory(const std::string& storyBinPath) {
   _font.loadFamily(_storyDir.c_str(), fontStem, /*twoBitThreshold=*/2);
   const uint32_t dtFont = PerfLog::nowSec() - tFont0;
 
-  // Load .media ENKM illustration sidecar if present.
+  // Load .media ENKM illustration sidecar if not already preloaded by showLoadingScreen.
   const uint32_t tMedia0 = PerfLog::nowSec();
-  _media.loadForStory(storyBinPath.c_str());
+  if (!_media.isLoadedFor(storyBinPath.c_str())) {
+    _media.loadForStory(storyBinPath.c_str());
+  }
   const uint32_t dtMedia = PerfLog::nowSec() - tMedia0;
 
   // Initialize ENK3 save store inside appDir().

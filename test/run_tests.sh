@@ -76,11 +76,12 @@ if [[ -f "$STAGING/stories/psyphon/core.bin" ]]; then
   [[ -f "$STAGING/app/active_story" ]] || { echo "FAIL: active_story not written"; exit 1; }
   echo "  PASS"
 
-  # 5. Relaunch after simulated sleep -> should auto-resume PSYPHON directly, then Back clears active_story
+  # 5. Relaunch after simulated sleep -> should auto-resume PSYPHON directly (with @cover splash), then Back clears active_story
   echo "[test 5] Auto-resume PSYPHON after wake (no library navigation needed)..."
   out="$(printf "bb" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
     DESSEN_FS_ROOT="$STAGING" "$RUNNER" "$APP")"
-  echo "$out" | grep -q "Resuming story" || { echo "FAIL: did not show Resuming splash"; exit 1; }
+  echo "$out" | grep -q "bitmap 0,0 480x800 src 480x800" || { echo "FAIL: did not draw @cover during resume"; exit 1; }
+  echo "$out" | grep -q "Resuming\.\.\." || { echo "FAIL: did not show Resuming badge on cover"; exit 1; }
   [[ ! -f "$STAGING/app/active_story" ]] || { echo "FAIL: active_story not cleared on Back"; exit 1; }
   echo "  PASS"
 fi
@@ -106,6 +107,7 @@ if [[ -f "$ROOT/test/fixtures/checkpoints_demo/story.bin" ]]; then
   # -> Take deadly trap (c) -> reveal story end (c)
   out="$(printf "cccccc" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=466x788 \
     DESSEN_FS_ROOT="$CP_STG" "$RUNNER" "$APP")"
+  echo "$out" | grep -q "Loading story\.\.\." || { echo "FAIL: expected fallback Loading modal without @cover"; exit 1; }
   echo "$out" | grep -q -- "-- The End --" || { echo "FAIL: expected story ending"; exit 1; }
   echo "$out" | grep -q "Story Menu" || { echo "FAIL: expected Story Menu pill at story end"; exit 1; }
 
