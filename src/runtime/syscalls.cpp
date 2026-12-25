@@ -150,6 +150,48 @@ void __stack_chk_fail(void) {
   for (;;) {}
 }
 
+// Hardware-accelerated & memoized replacement for ink::hash_data(const unsigned char*, size_t).
+// inkcpp's story_impl::hash() is uncached and gets called 5x on snapshot restore
+// and 1x on every save. Running software hash_data over a 454 KB story inside
+// RV32IM took ~2s per call (10s on load, 2s per save). Delegating to the host's
+// native SHA-256 (dsn_hash) + memoizing (ptr, len, head, tail) drops it to ~1ms once.
+extern "C" uint32_t __real__ZN3ink9hash_dataEPKhj(const unsigned char* data, size_t len);
+extern "C" uint32_t __wrap__ZN3ink9hash_dataEPKhj(const unsigned char* data, size_t len) {
+  static const unsigned char* s_ptr = nullptr;
+  static size_t s_len = 0;
+  static uint32_t s_head = 0;
+  static uint32_t s_tail = 0;
+  static uint32_t s_hash = 0;
+
+  uint32_t head = 0, tail = 0;
+  if (data && len >= 4) {
+    std::memcpy(&head, data, 4);
+    std::memcpy(&tail, data + len - 4, 4);
+  }
+  if (data && data == s_ptr && len == s_len && head == s_head && tail == s_tail && s_hash != 0) {
+    return s_hash;
+  }
+
+  uint32_t result = 0;
+  uint8_t digest[32];
+  if (data && len > 0 && dsn_hash(DSN_HASH_SHA256, data, static_cast<int>(len), digest, sizeof(digest)) == 32) {
+    result = static_cast<uint32_t>(digest[0]) | (static_cast<uint32_t>(digest[1]) << 8) |
+             (static_cast<uint32_t>(digest[2]) << 16) | (static_cast<uint32_t>(digest[3]) << 24);
+    if (result == 0) result = 1;
+  } else {
+    result = __real__ZN3ink9hash_dataEPKhj(data, len);
+  }
+
+  if (data && len >= 4) {
+    s_ptr = data;
+    s_len = len;
+    s_head = head;
+    s_tail = tail;
+    s_hash = result;
+  }
+  return result;
+}
+
 }  // extern "C"
 
 // Replace libstdc++ throwing helpers and std::nothrow so zero exception/unwind

@@ -267,7 +267,6 @@ int StoryLibrary::run(const dsn_device_info& dev, int initialSelection) {
         break;
 
       case DSN_EV_CONFIRM:
-        draw(dev, selected, pageOffset, "Loading story...");
         return selected;
 
       case DSN_EV_TAP: {
@@ -281,7 +280,6 @@ int StoryLibrary::run(const dsn_device_info& dev, int initialSelection) {
           for (int i = pageOffset; i < endIdx; ++i) {
             const int ry = contentTop + (i - pageOffset) * (rh + 8);
             if (ty >= ry && ty < ry + rh) {
-              draw(dev, i, pageOffset, "Loading story...");
               return i;
             }
           }

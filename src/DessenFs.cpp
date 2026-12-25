@@ -195,6 +195,45 @@ std::string makeAppSavePath(const char* storyBinPath) {
   return appDir() + "/save-" + clean + ".sav";
 }
 
+uint32_t fastHash32(const uint8_t* data, size_t len) {
+  if (!data || len == 0) return 0;
+  uint8_t digest[32];
+  if (dsn_hash(DSN_HASH_SHA256, data, static_cast<int>(len), digest, sizeof(digest)) == 32) {
+    uint32_t h = static_cast<uint32_t>(digest[0]) | (static_cast<uint32_t>(digest[1]) << 8) |
+                 (static_cast<uint32_t>(digest[2]) << 16) | (static_cast<uint32_t>(digest[3]) << 24);
+    return h ? h : 1u;
+  }
+  // Fallback FNV-1a if host lacks crypto service
+  uint32_t h = 2166136261u;
+  for (size_t i = 0; i < len; ++i) {
+    h ^= data[i];
+    h *= 16777619u;
+  }
+  return h;
+}
+
+std::string loadActiveStory() {
+  const std::string p = appDir() + "/active_story";
+  char buf[256];
+  int n = trackedReadAt(p.c_str(), static_cast<int>(p.size()), 0, buf, static_cast<int>(sizeof(buf) - 1));
+  if (n <= 0) return {};
+  buf[n] = '\0';
+  while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = '\0';
+  if (n == 0 || !fileExists(buf)) return {};
+  return std::string(buf, static_cast<size_t>(n));
+}
+
+void saveActiveStory(const std::string& storyBinPath) {
+  if (storyBinPath.empty()) return;
+  const std::string p = appDir() + "/active_story";
+  writeWholeFile(p.c_str(), reinterpret_cast<const uint8_t*>(storyBinPath.data()), storyBinPath.size());
+}
+
+void clearActiveStory() {
+  const std::string p = appDir() + "/active_story";
+  dsn_fs_delete(p.c_str(), static_cast<int>(p.size()));
+}
+
 DessenFileReader::DessenFileReader(std::string path) : _path(std::move(path)) {}
 
 size_t DessenFileReader::read(void* buf, size_t size) {

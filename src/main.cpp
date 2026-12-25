@@ -3,6 +3,7 @@
 #include <cstring>
 #include <memory>
 
+#include "DessenFs.h"
 #include "PerfLog.h"
 #include "StoryLibrary.h"
 #include "StoryPlayer.h"
@@ -29,6 +30,20 @@ int main(void) {
                           static_cast<unsigned>(dev.has_psram),
                           static_cast<unsigned>(dev.hint_height));
 
+  // If the device went to sleep (power-cut) while reading a story, active_story
+  // is still present -> jump straight back into that story on relaunch instead
+  // of making the user re-find it in the library. Pressing Back clears it.
+  std::string resumePath = eenk_dsn::loadActiveStory();
+  if (!resumePath.empty()) {
+    eenk_dsn::PerfLog::logf("AUTO_RESUME path=%s", resumePath.c_str());
+    {
+      auto player = std::make_unique<eenk_dsn::StoryPlayer>();
+      player->run(dev, resumePath, /*isResume=*/true);
+    }
+    eenk_dsn::clearActiveStory();
+    eenk_dsn::PerfLog::flush();
+  }
+
   eenk_dsn::StoryLibrary library;
   int lastSelection = 0;
 
@@ -42,13 +57,15 @@ int main(void) {
 
     lastSelection = chosen;
     const std::string storyPath = library.entries()[static_cast<size_t>(chosen)].binPath;
+    eenk_dsn::saveActiveStory(storyPath);
 
     // Heap-allocate StoryPlayer so it stays off the stack and releases all story,
     // font, and runner memory immediately upon returning to the library screen.
     {
       auto player = std::make_unique<eenk_dsn::StoryPlayer>();
-      player->run(dev, storyPath);
+      player->run(dev, storyPath, /*isResume=*/false);
     }
+    eenk_dsn::clearActiveStory();
     eenk_dsn::PerfLog::flush();
   }
 }

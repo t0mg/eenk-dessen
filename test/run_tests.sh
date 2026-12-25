@@ -68,18 +68,27 @@ if [[ -f "$STAGING/stories/psyphon/core.bin" ]]; then
   echo "$out" | grep -q "In progress" || { echo "FAIL: Library did not reflect saved progress"; exit 1; }
   echo "  PASS (save-psyphon.sav created & Library shows 'In progress')"
 
-  # 4. Reload PSYPHON from save and verify it resumes mid-story (not fresh)
-  echo "[test 4] Resume PSYPHON from saved ENK3 state..."
+  # 4. Reload PSYPHON from save and simulate sleep (EOF without Back -> active_story stays)
+  echo "[test 4] Resume PSYPHON from saved ENK3 state (simulate sleep)..."
   printf "nnc" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
     DESSEN_FS_ROOT="$STAGING" DESSEN_SNAPSHOT="$ROOT/build/test_psyphon_resumed.png" \
     "$RUNNER" "$APP" >/dev/null
+  [[ -f "$STAGING/app/active_story" ]] || { echo "FAIL: active_story not written"; exit 1; }
+  echo "  PASS"
+
+  # 5. Relaunch after simulated sleep -> should auto-resume PSYPHON directly, then Back clears active_story
+  echo "[test 5] Auto-resume PSYPHON after wake (no library navigation needed)..."
+  out="$(printf "bb" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
+    DESSEN_FS_ROOT="$STAGING" "$RUNNER" "$APP")"
+  echo "$out" | grep -q "Resuming story" || { echo "FAIL: did not show Resuming splash"; exit 1; }
+  [[ ! -f "$STAGING/app/active_story" ]] || { echo "FAIL: active_story not cleared on Back"; exit 1; }
   echo "  PASS"
 fi
 
 if [[ -f "$STAGING/stories/the_intercept/story.bin" ]]; then
-  # 5. Play The Intercept with SpecialElite.epdfont + ENKM .media illustration + Story Menu
-  echo "[test 5] Play The Intercept (SpecialElite.epdfont + ENKM .media illustration)..."
-  printf "nnnnc" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
+  # 6. Play The Intercept with SpecialElite.epdfont + ENKM .media illustration + Story Menu
+  echo "[test 6] Play The Intercept (SpecialElite.epdfont + ENKM .media illustration)..."
+  printf "nnnncb" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
     DESSEN_FS_ROOT="$STAGING" DESSEN_SNAPSHOT="$ROOT/build/test_intercept.png" \
     "$RUNNER" "$APP" >/dev/null
   [[ -f "$STAGING/app/save-the_intercept.sav" ]] || { echo "FAIL: save-the_intercept.sav not created"; exit 1; }

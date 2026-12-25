@@ -15,16 +15,6 @@ namespace eenk_dsn {
 
 namespace {
 
-// FNV-1a 32-bit hash over the story payload for ENK3 save verification.
-uint32_t fnv1a32(const uint8_t* data, size_t len) {
-  uint32_t h = 2166136261u;
-  for (size_t i = 0; i < len; ++i) {
-    h ^= data[i];
-    h *= 16777619u;
-  }
-  return h;
-}
-
 void drawTextClamped(int x, int y, int w, int h, const std::string& s,
                      int font, int align, int flags) {
   int len = static_cast<int>(s.size());
@@ -33,13 +23,34 @@ void drawTextClamped(int x, int y, int w, int h, const std::string& s,
   PerfLog::counters().textCalls++;
 }
 
-int measureNativeWidth(const std::string& s, int font, int flags) {
-  int len = static_cast<int>(s.size());
+int measureNativeWidth(const char* s, int len, int font, int flags) {
+  if (!s || len <= 0) return 0;
   if (len > 199) len = 199;
-  unsigned packed = dsn_measure_text(s.c_str(), len, font, flags);
+  unsigned packed = dsn_measure_text(s, len, font, flags);
   PerfLog::counters().measureCalls++;
   PerfLog::counters().measureBytes += static_cast<uint32_t>(len);
   return static_cast<int>(packed >> 16);
+}
+
+int measureNativeWidth(const std::string& s, int font, int flags) {
+  return measureNativeWidth(s.c_str(), static_cast<int>(s.size()), font, flags);
+}
+
+std::string probeStoryTitle(const std::string& binPath) {
+  uint8_t hdr[eenk::StoryMetadata::SIZE];
+  const int got = dsn_fs_read_at(binPath.c_str(), static_cast<int>(binPath.size()),
+                                 0, hdr, static_cast<int>(sizeof(hdr)));
+  eenk::StoryMetadata meta{};
+  if (got >= static_cast<int>(eenk::StoryMetadata::SIZE) &&
+      eenk::StoryMetadata::parse(hdr, static_cast<size_t>(got), &meta) &&
+      meta.title[0]) {
+    return std::string(meta.title);
+  }
+  size_t slash = binPath.find_last_of('/');
+  std::string base = (slash == std::string::npos) ? binPath : binPath.substr(slash + 1);
+  size_t dot = base.find_last_of('.');
+  if (dot != std::string::npos) base.resize(dot);
+  return base.empty() ? std::string("Story") : base;
 }
 
 size_t countHistoryChars(const std::deque<eenk::Paragraph>& hist) {
@@ -71,6 +82,32 @@ int StoryPlayer::viewportTop() const {
 int StoryPlayer::viewportBottom(const dsn_device_info& dev) const {
   const int smallH = dsn_line_height(DSN_FONT_SMALL);
   return static_cast<int>(dev.height) - static_cast<int>(dev.hint_height) - smallH - 18;
+}
+
+void StoryPlayer::showLoadingScreen(const dsn_device_info& dev, const std::string& storyBinPath,
+                                    bool isResume) const {
+  const int w = dev.width;
+  const int h = dev.height;
+  const int bodyH = dsn_line_height(DSN_FONT_BODY);
+  const int smallH = dsn_line_height(DSN_FONT_SMALL);
+
+  const std::string title = probeStoryTitle(storyBinPath);
+  const int cardW = std::min(w - kMarginX * 2, 380);
+  const int cardH = bodyH + smallH + 46;
+  const int cardX = (w - cardW) / 2;
+  const int cardY = (h - cardH) / 2;
+
+  dsn_set_clip(0, 0, -1, -1);
+  dsn_back_button(0, 0, 0, 0);
+  dsn_clear();
+
+  dsn_stroke(cardX, cardY, cardW, cardH, DSN_BLACK, 2, 12, DSN_CORNERS_ALL);
+  drawTextClamped(cardX + 18, cardY + 14, cardW - 36, bodyH, title,
+                  DSN_FONT_BODY, DSN_ALIGN_CENTER, DSN_TEXT_BOLD);
+  drawTextClamped(cardX + 18, cardY + 22 + bodyH, cardW - 36, smallH,
+                  isResume ? "Resuming story..." : "Loading story...",
+                  DSN_FONT_SMALL, DSN_ALIGN_CENTER, 0);
+  dsn_refresh();
 }
 
 bool StoryPlayer::loadStory(const std::string& storyBinPath) {
@@ -116,7 +153,7 @@ bool StoryPlayer::loadStory(const std::string& storyBinPath) {
   // Initialize ENK3 save store inside appDir().
   _fsOps = makeEenkFileSystemOps();
   const uint32_t tHash0 = PerfLog::nowSec();
-  const uint32_t storyHash = fnv1a32(_storyBytes.data(), _storyBytes.size());
+  const uint32_t storyHash = fastHash32(_storyBytes.data(), _storyBytes.size());
   const uint32_t dtHash = PerfLog::nowSec() - tHash0;
   _saveStore.init(makeAppSavePath(storyBinPath.c_str()), storyHash);
 
@@ -255,24 +292,27 @@ int StoryPlayer::measureNativeWord(const std::string& word) const {
   if (word.empty()) return 0;
   if (!_nativeCharCacheInit) {
     for (int i = 0; i < 96; ++i) _nativeCharW[i] = -1;
+    _nativePipePipeW = measureNativeWidth("||", 2, DSN_FONT_BODY, 0);
     _nativeCharCacheInit = true;
   }
 
-  // GfxRenderer::getTextWidth() is strictly additive per glyph (no kerning),
-  // so caching single printable ASCII character widths eliminates almost all
-  // VM->host dsn_measure_text() syscalls after the first few sentences.
+  // CrossPoint's GfxRenderer::getTextWidth() uses EpdFont::getTextDimensions()
+  // (tight ink bbox maxX - minX, NOT advanceX, and 0 for a bare space " ").
+  // Wrapping each ASCII char inside "|c|" and subtracting "||" yields its exact
+  // advanceX, including space width, with zero trailing-ink undercount.
   int total = 0;
   for (unsigned char c : word) {
     if (c < 0x20 || c >= 0x7F) {
+      // Measure non-ASCII words inside sentinels if short, else directly.
       return measureNativeWidth(word, DSN_FONT_BODY, 0);
     }
     int16_t& cached = _nativeCharW[c - 0x20];
     if (cached < 0) {
-      char s[2] = {static_cast<char>(c), '\0'};
-      unsigned packed = dsn_measure_text(s, 1, DSN_FONT_BODY, 0);
-      PerfLog::counters().measureCalls++;
-      PerfLog::counters().measureBytes++;
-      cached = static_cast<int16_t>(packed >> 16);
+      char s[4] = {'|', static_cast<char>(c), '|', '\0'};
+      int adv = measureNativeWidth(s, 3, DSN_FONT_BODY, 0) - _nativePipePipeW;
+      if (adv <= 0) adv = measureNativeWidth(s + 1, 1, DSN_FONT_BODY, 0);
+      if (adv <= 0) adv = 6;
+      cached = static_cast<int16_t>(adv);
     }
     total += cached;
   }
@@ -285,16 +325,73 @@ void StoryPlayer::wrapNativeText(const std::string& text, int maxWidth,
   if (text.empty() || maxWidth <= 0) return;
 
   const int spaceW = measureNativeWord(" ");
-  std::string cur;
+  std::vector<std::string> lineWords;
   int curW = 0;
-  size_t i = 0;
 
+  auto joinWords = [](const std::vector<std::string>& ws) -> std::string {
+    std::string s;
+    for (size_t k = 0; k < ws.size(); ++k) {
+      if (k > 0) s.push_back(' ');
+      s += ws[k];
+    }
+    return s;
+  };
+
+  // Emit `lineWords`, verifying with a single exact host measureNativeWidth()
+  // so kerning or glyph overhang can NEVER cause CrossPoint to ellipsize a line.
+  auto flushLine = [&](std::vector<std::string>& carry) {
+    while (!lineWords.empty()) {
+      std::string joined = joinWords(lineWords);
+      if (lineWords.size() == 1 || measureNativeWidth(joined, DSN_FONT_BODY, 0) <= maxWidth) {
+        outLines.push_back({eenk::StyledRun(std::move(joined), eenk::TextStyle::Regular)});
+        lineWords.clear();
+        curW = 0;
+        return;
+      }
+      // Actual host width exceeded maxWidth: push last word onto carry for next line.
+      carry.push_back(std::move(lineWords.back()));
+      lineWords.pop_back();
+    }
+    curW = 0;
+  };
+
+  auto pushWord = [&](std::string word) {
+    int wordW = measureNativeWord(word);
+    if (!lineWords.empty() && curW + spaceW + wordW > maxWidth) {
+      std::vector<std::string> carry;
+      flushLine(carry);
+      // Re-insert any carried words (in original order) followed by `word`.
+      for (auto it = carry.rbegin(); it != carry.rend(); ++it) {
+        int cw = measureNativeWord(*it);
+        curW = lineWords.empty() ? cw : (curW + spaceW + cw);
+        lineWords.push_back(std::move(*it));
+      }
+      // If carried words + new word still overflow, flush once more.
+      if (!lineWords.empty() && curW + spaceW + wordW > maxWidth) {
+        std::vector<std::string> carry2;
+        flushLine(carry2);
+        for (auto it = carry2.rbegin(); it != carry2.rend(); ++it) {
+          int cw = measureNativeWord(*it);
+          curW = lineWords.empty() ? cw : (curW + spaceW + cw);
+          lineWords.push_back(std::move(*it));
+        }
+      }
+    }
+    curW = lineWords.empty() ? wordW : (curW + spaceW + wordW);
+    lineWords.push_back(std::move(word));
+  };
+
+  size_t i = 0;
   while (i < text.size()) {
     if (text[i] == '\n') {
-      if (!cur.empty()) {
-        outLines.push_back({eenk::StyledRun(cur, eenk::TextStyle::Regular)});
-        cur.clear();
-        curW = 0;
+      std::vector<std::string> carry;
+      flushLine(carry);
+      while (!carry.empty()) {
+        for (auto it = carry.rbegin(); it != carry.rend(); ++it) {
+          lineWords.push_back(std::move(*it));
+        }
+        carry.clear();
+        flushLine(carry);
       }
       ++i;
       continue;
@@ -304,24 +401,18 @@ void StoryPlayer::wrapNativeText(const std::string& text, int maxWidth,
     while (j < text.size() && text[j] != ' ' && text[j] != '\t' && text[j] != '\n') ++j;
     if (j == i) continue;
 
-    std::string word = text.substr(i, j - i);
-    const int wordW = measureNativeWord(word);
-    if (!cur.empty() && curW + spaceW + wordW > maxWidth) {
-      outLines.push_back({eenk::StyledRun(cur, eenk::TextStyle::Regular)});
-      cur = std::move(word);
-      curW = wordW;
-    } else if (cur.empty()) {
-      cur = std::move(word);
-      curW = wordW;
-    } else {
-      cur.push_back(' ');
-      cur += word;
-      curW += spaceW + wordW;
-    }
+    pushWord(text.substr(i, j - i));
     i = j;
   }
-  if (!cur.empty()) {
-    outLines.push_back({eenk::StyledRun(cur, eenk::TextStyle::Regular)});
+
+  std::vector<std::string> carry;
+  flushLine(carry);
+  while (!carry.empty()) {
+    for (auto it = carry.rbegin(); it != carry.rend(); ++it) {
+      lineWords.push_back(std::move(*it));
+    }
+    carry.clear();
+    flushLine(carry);
   }
 }
 
@@ -386,7 +477,7 @@ void StoryPlayer::rebuildLayout(const dsn_device_info& dev) {
 
     for (size_t li = 0; li < cachedLines.size(); ++li) {
       VisualLine vl;
-      vl.runs = cachedLines[li];
+      vl.runs = &cachedLines[li];
       vl.isOld = para.isOld;
       vl.drawHeight = lh;
       vl.totalHeight = lh + (li + 1 == cachedLines.size() ? paraGap : 0);
@@ -620,12 +711,12 @@ void StoryPlayer::draw(const dsn_device_info& dev) {
       }
     } else {
       // Never slice text lines horizontally across viewport edges.
-      if (lineY < vpTop || lineY + vl.drawHeight > vpBot) continue;
+      if (lineY < vpTop || lineY + vl.drawHeight > vpBot || !vl.runs) continue;
       if (_font.isLoaded()) {
-        _font.drawRuns(kMarginX, lineY, contentW, vl.runs, DSN_BLACK);
+        _font.drawRuns(kMarginX, lineY, contentW, *vl.runs, DSN_BLACK);
       } else {
         std::string plain;
-        for (const auto& r : vl.runs) plain += r.text;
+        for (const auto& r : *vl.runs) plain += r.text;
         drawTextClamped(kMarginX, lineY, contentW, lh, plain, DSN_FONT_BODY, DSN_ALIGN_LEFT, 0);
       }
     }
@@ -961,7 +1052,9 @@ bool StoryPlayer::runStoryMenu(const dsn_device_info& dev) {
   }
 }
 
-bool StoryPlayer::run(const dsn_device_info& dev, const std::string& storyBinPath) {
+bool StoryPlayer::run(const dsn_device_info& dev, const std::string& storyBinPath, bool isResume) {
+  showLoadingScreen(dev, storyBinPath, isResume);
+
   if (!loadStory(storyBinPath)) {
     dsn_set_clip(0, 0, -1, -1);
     dsn_clear();

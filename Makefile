@@ -79,6 +79,7 @@ LDFLAGS := $(ARCH_FLAGS) -nostartfiles -nodefaultlibs \
            -T src/runtime/app.ld \
            -Wl,--defsym=APP_MEM=$(APP_MEM) \
            -Wl,--defsym=APP_STACK=$(APP_STACK) \
+           -Wl,--wrap=_ZN3ink9hash_dataEPKhj \
            -Wl,--gc-sections -Wl,--no-relax -Wl,--no-warn-rwx-segments \
            -Wl,-Map=$(OUT)/eenk.map
 
@@ -154,6 +155,7 @@ $(OUT)/eenk-device.elf: $(OBJS) src/runtime/app.ld
 	@mkdir -p $(OUT)
 	$(CXX) $(ARCH_FLAGS) -nostartfiles -nodefaultlibs -T src/runtime/app.ld \
 	  -Wl,--defsym=APP_MEM=4194304 -Wl,--defsym=APP_STACK=$(APP_STACK) \
+	  -Wl,--wrap=_ZN3ink9hash_dataEPKhj \
 	  -Wl,--gc-sections -Wl,--no-relax -Wl,--no-warn-rwx-segments \
 	  -Wl,-Map=$(OUT)/eenk-device.map $(OBJS) $(LDLIBS) -o $@
 

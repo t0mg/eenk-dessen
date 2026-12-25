@@ -30,6 +30,14 @@ bool listDir(const char* dirPath, std::vector<std::string>& outEntries);
 //   "<appDir>/save-<slug>.sav"
 std::string makeAppSavePath(const char* storyBinPath);
 
+// Fast native 32-bit story hash backed by dsn_hash(DSN_HASH_SHA256).
+uint32_t fastHash32(const uint8_t* data, size_t len);
+
+// Persist/clear the active story path in <appDir>/active_story for auto-resume after sleep.
+std::string loadActiveStory();
+void saveActiveStory(const std::string& storyBinPath);
+void clearActiveStory();
+
 // Buffered seekable IReader backed by dsn_fs_read_at().
 class DessenFileReader final : public eenk::IReader {
  public:

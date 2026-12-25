@@ -26,11 +26,13 @@ class StoryPlayer {
  public:
   // Run the player for `storyBinPath` until the user navigates back to the
   // library (returns true) or encounters a fatal load error (returns false).
-  bool run(const dsn_device_info& dev, const std::string& storyBinPath);
+  bool run(const dsn_device_info& dev, const std::string& storyBinPath, bool isResume = false);
 
  private:
   struct VisualLine {
-    std::vector<eenk::StyledRun> runs;
+    // Non-owning pointer into _wrappedHistory[pi][li] (deque elements have stable
+    // addresses across push_back/pop_front), avoiding ~450 vector/string copies per turn.
+    const std::vector<eenk::StyledRun>* runs = nullptr;
     std::string imagePath;
     bool isImage = false;
     bool isSeparator = false;
@@ -44,6 +46,8 @@ class StoryPlayer {
     int height = 0;
   };
 
+  void showLoadingScreen(const dsn_device_info& dev, const std::string& storyBinPath,
+                         bool isResume) const;
   bool loadStory(const std::string& storyBinPath);
   void startFresh();
   void applyTurn(bool markPreviousOld);
@@ -95,8 +99,10 @@ class StoryPlayer {
   // only wraps newly added paragraphs instead of re-wrapping the whole history.
   std::deque<std::vector<std::vector<eenk::StyledRun>>> _wrappedHistory;
   int _wrapCacheWidth = 0;
-  // Lazy single-char width cache for native DSN_FONT_BODY ASCII 0x20..0x7F.
+  // Lazy true-advanceX single-char width cache for native DSN_FONT_BODY ASCII 0x20..0x7E
+  // measured via measure("|c|") - measure("||") to match EpdFont::getTextDimensions().
   mutable int16_t _nativeCharW[96] = {};
+  mutable int16_t _nativePipePipeW = -1;
   mutable bool _nativeCharCacheInit = false;
 
   std::vector<eenk::ChoiceInfo> _choices;
