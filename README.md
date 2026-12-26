@@ -153,7 +153,7 @@ Copy the contents of [`eenk.crosspoint-plugin/`](eenk.crosspoint-plugin/) (or ru
 
 ```sh
 # Clone with all submodules (dessen, freeink-sdk, eenk, inkcpp)
-git clone --recurse-submodules <repo-url>
+git clone --recurse-submodules https://github.com/t0mg/eenk-dessen.git
 cd eenk-dessen
 
 # Build 1 MiB desktop-runner binary, verify 100% pure RV32IM, check Plugin Hub contract, and run all 11 tests
