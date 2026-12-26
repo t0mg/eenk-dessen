@@ -190,6 +190,8 @@ After UI changes, run `make screenshots` and inspect `git diff docs/screenshots/
 ## Repository Layout
 
 ```text
+├── .github/
+│   └── workflows/              # CI build/test & automated GitHub Release workflows
 ├── Makefile
 ├── eenk.crosspoint-plugin/     # CrossPoint Plugin Hub installable payload
 │   ├── manifest.json           # Plugin metadata (name="eenk", mount="files", requires=["psram"])

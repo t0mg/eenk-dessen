@@ -30,13 +30,14 @@ if [[ "$rc" -ne 103 ]]; then
 fi
 echo "  PASS (exit 103)"
 
-# Stage sample stories if available from sibling ../eenk or deps/eenk.
-STORY_SRC=""
-if [[ -d "$ROOT/../eenk/docs/assets-webonly/stories" ]]; then
-  STORY_SRC="$ROOT/../eenk/docs/assets-webonly/stories"
-elif [[ -d "$ROOT/deps/eenk/stories" ]]; then
-  STORY_SRC="$ROOT/deps/eenk/stories"
+# Stage sample stories from bundled deps/eenk submodule (fallback to sibling ../eenk).
+DOCS_SRC=""
+if [[ -d "$ROOT/deps/eenk/docs/assets-webonly/stories" && -f "$ROOT/deps/eenk/docs/catalog.json" ]]; then
+  DOCS_SRC="$ROOT/deps/eenk/docs"
+elif [[ -d "$ROOT/../eenk/docs/assets-webonly/stories" && -f "$ROOT/../eenk/docs/catalog.json" ]]; then
+  DOCS_SRC="$ROOT/../eenk/docs"
 fi
+STORY_SRC="${DOCS_SRC:+$DOCS_SRC/assets-webonly/stories}"
 
 rm -rf "$STAGING"
 mkdir -p "$STAGING/stories" "$STAGING/app/fonts"
@@ -228,7 +229,7 @@ if [[ -f "$STAGING/stories/love/story.bin" ]]; then
   echo "  PASS"
 fi
 
-if [[ -f "$ROOT/../eenk/docs/catalog.json" && -f "$STAGING/stories/the_intercept/story.bin" ]]; then
+if [[ -n "$DOCS_SRC" && -f "$DOCS_SRC/catalog.json" && -f "$STAGING/stories/the_intercept/story.bin" ]]; then
   # 10. Built-in Story Catalog:
   #     10a: Empty Library CTA (brand-new SD with no /stories/) -> Wi-Fi -> Catalog ->
   #          install loose-file story (The Intercept) -> falls back to appDir -> appears in Library.
@@ -239,7 +240,7 @@ if [[ -f "$ROOT/../eenk/docs/catalog.json" && -f "$STAGING/stories/the_intercept
   rm -rf "$NET_STG"
   mkdir -p "$NET_STG/t0mg.github.io/eenk/assets/stories/the_intercept" \
            "$NET_STG/blog.smwhr.net/share/mandonez"
-  cp "$ROOT/../eenk/docs/catalog.json" "$NET_STG/t0mg.github.io/eenk/catalog.json"
+  cp "$DOCS_SRC/catalog.json" "$NET_STG/t0mg.github.io/eenk/catalog.json"
   cp "$STAGING/stories/the_intercept"/* "$NET_STG/t0mg.github.io/eenk/assets/stories/the_intercept/"
   for ts in psyphon the_intercept love let_that_sink_in row_row_row panique_a_mandonez; do
     if [[ -f "$STORY_SRC/$ts/thumbnail.jpg" ]]; then

@@ -1,0 +1,181 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (MAJOR.MINOR.PATCH, e.g. 0.1.0)"
+        required: true
+        type: string
+      draft:
+        description: "Create as a draft release (Plugin Hub only indexes published releases)"
+        required: false
+        default: false
+        type: boolean
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+
+permissions:
+  contents: write
+
+env:
+  ESP_TOOLCHAIN_TAG: esp-14.2.0_20251107
+  ESP_TOOLCHAIN_ARCHIVE: riscv32-esp-elf-14.2.0_20251107-x86_64-linux-gnu.tar.xz
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+          fetch-depth: 0
+
+      - name: Resolve and validate release version
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            if [[ "$REF_NAME" != "main" ]]; then
+              echo "::error::Release workflow_dispatch must be run from 'main' (got '$REF_NAME')"
+              exit 1
+            fi
+            ver="${INPUT_VERSION#v}"
+            if [[ ! "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Version must be MAJOR.MINOR.PATCH (got '$INPUT_VERSION')"
+              exit 1
+            fi
+            tag="v$ver"
+            if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+              echo "::error::Tag $tag already exists"
+              exit 1
+            fi
+          else
+            tag="$REF_NAME"
+            ver="${tag#v}"
+            if [[ ! "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Tag must match vMAJOR.MINOR.PATCH (got '$tag')"
+              exit 1
+            fi
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version=$ver tag=$tag (event=$EVENT_NAME)"
+
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libssl-dev zlib1g-dev pkg-config zip
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Cache Espressif RISC-V GCC toolchain
+        id: cache-toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.toolchain/riscv32-esp-elf
+          key: ${{ runner.os }}-${{ env.ESP_TOOLCHAIN_ARCHIVE }}
+
+      - name: Download Espressif RISC-V GCC toolchain
+        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/.toolchain"
+          curl -fSL \
+            "https://github.com/espressif/crosstool-NG/releases/download/${ESP_TOOLCHAIN_TAG}/${ESP_TOOLCHAIN_ARCHIVE}" \
+            -o "/tmp/${ESP_TOOLCHAIN_ARCHIVE}"
+          tar -xJf "/tmp/${ESP_TOOLCHAIN_ARCHIVE}" -C "$HOME/.toolchain"
+          rm -f "/tmp/${ESP_TOOLCHAIN_ARCHIVE}"
+
+      - name: Export toolchain path
+        run: echo "TOOLCHAIN_BIN=$HOME/.toolchain/riscv32-esp-elf/bin" >> "$GITHUB_ENV"
+
+      - name: Update manifest version (workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          p = Path("eenk.crosspoint-plugin/manifest.json")
+          m = json.loads(p.read_text(encoding="utf-8"))
+          m["version"] = os.environ["RELEASE_VERSION"]
+          p.write_text(json.dumps(m, indent=2) + "\n", encoding="utf-8")
+          PY
+
+      - name: Verify committed payload & manifest version match pushed tag
+        if: github.event_name == 'push'
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          python3 tools/check_hub_contract.py .
+          python3 - <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          m = json.loads(Path("eenk.crosspoint-plugin/manifest.json").read_text(encoding="utf-8"))
+          if m.get("version") != os.environ["RELEASE_VERSION"]:
+            sys.exit(
+              f"manifest.json version ({m.get('version')!r}) does not match tag ({os.environ['RELEASE_VERSION']!r})"
+            )
+          PY
+
+      - name: Build 4 MiB PSRAM device bundle, verify ISA & contract, and run full test suite
+        run: |
+          make TOOLCHAIN_BIN="$TOOLCHAIN_BIN" deps/dessen/sdk/dessen_calls.h
+          make -j"$(nproc)" TOOLCHAIN_BIN="$TOOLCHAIN_BIN" all runner build/eenk-device.elf
+          make TOOLCHAIN_BIN="$TOOLCHAIN_BIN" device test
+
+      - name: Commit updated plugin payload and push tag (workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add eenk.crosspoint-plugin/manifest.json eenk.crosspoint-plugin/app.bin
+          if ! git diff --cached --quiet; then
+            git commit -m "Release ${RELEASE_TAG}"
+            git push origin HEAD:main
+          fi
+          git tag -a "$RELEASE_TAG" -m "Release ${RELEASE_TAG}"
+          git push origin "$RELEASE_TAG"
+
+      - name: Package manual SD install archive
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          mkdir -p dist
+          (cd build/sd/plugins && zip -r "$GITHUB_WORKSPACE/dist/eenk-${RELEASE_VERSION}.zip" eenk/)
+          (cd dist && sha256sum "eenk-${RELEASE_VERSION}.zip" > "eenk-${RELEASE_VERSION}.zip.sha256")
+          ls -lh dist/
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          IS_DRAFT: ${{ inputs.draft == true }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists; skipping creation."
+            exit 0
+          fi
+          draft_flag=""
+          if [[ "$IS_DRAFT" == "true" ]]; then
+            draft_flag="--draft"
+          fi
+          gh release create "$RELEASE_TAG" \
+            "dist/eenk-${RELEASE_VERSION}.zip" \
+            "dist/eenk-${RELEASE_VERSION}.zip.sha256" \
+            --title "eenk ${RELEASE_TAG}" \
+            --generate-notes \
+            $draft_flag

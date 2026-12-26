@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  ESP_TOOLCHAIN_TAG: esp-14.2.0_20251107
+  ESP_TOOLCHAIN_ARCHIVE: riscv32-esp-elf-14.2.0_20251107-x86_64-linux-gnu.tar.xz
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libssl-dev zlib1g-dev pkg-config
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Cache Espressif RISC-V GCC toolchain
+        id: cache-toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.toolchain/riscv32-esp-elf
+          key: ${{ runner.os }}-${{ env.ESP_TOOLCHAIN_ARCHIVE }}
+
+      - name: Download Espressif RISC-V GCC toolchain
+        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/.toolchain"
+          curl -fSL \
+            "https://github.com/espressif/crosstool-NG/releases/download/${ESP_TOOLCHAIN_TAG}/${ESP_TOOLCHAIN_ARCHIVE}" \
+            -o "/tmp/${ESP_TOOLCHAIN_ARCHIVE}"
+          tar -xJf "/tmp/${ESP_TOOLCHAIN_ARCHIVE}" -C "$HOME/.toolchain"
+          rm -f "/tmp/${ESP_TOOLCHAIN_ARCHIVE}"
+
+      - name: Verify toolchain
+        run: |
+          echo "TOOLCHAIN_BIN=$HOME/.toolchain/riscv32-esp-elf/bin" >> "$GITHUB_ENV"
+          "$HOME/.toolchain/riscv32-esp-elf/bin/riscv32-esp-elf-g++" --version
+
+      - name: Build desktop image, verify pure RV32IM, check Plugin Hub contract, and run tests
+        run: |
+          make TOOLCHAIN_BIN="$TOOLCHAIN_BIN" deps/dessen/sdk/dessen_calls.h
+          make -j"$(nproc)" TOOLCHAIN_BIN="$TOOLCHAIN_BIN" all runner
+          make TOOLCHAIN_BIN="$TOOLCHAIN_BIN" test
+
+      - name: Build 4 MiB PSRAM device bundle and inspect footprint
+        run: |
+          make -j"$(nproc)" TOOLCHAIN_BIN="$TOOLCHAIN_BIN" build/eenk-device.elf
+          make TOOLCHAIN_BIN="$TOOLCHAIN_BIN" device size
+
+      - name: Verify golden screenshot generation
+        run: bash tools/gen_screenshots.sh --out build/screenshots
+
+      - name: Upload SD plugin bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: eenk-plugin-sd
+          path: build/sd/plugins/eenk/
+          if-no-files-found: error
+
+      - name: Upload generated screenshots artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: eenk-screenshots
+          path: build/screenshots/*.png
+          if-no-files-found: error
