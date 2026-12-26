@@ -22,7 +22,9 @@
   const CATALOG_BASE_URL = 'https://t0mg.github.io/eenk/stories/';
   const STORIES_DIR = '/stories';
   const TEMP_DL_FILENAME = 'eenk_dl_tmp.bin';
-  const MAX_PROBE_MEDIA_PREFIX_BYTES = 160 * 1024;
+  const GREEDY_MEDIA_MAX_BYTES = 128 * 1024;
+  const MAX_PROBE_MEDIA_BYTES = 2 * 1024 * 1024;
+  const LOCAL_META_STORAGE_KEY = 'eenk_local_meta_v1';
 
   /* ── String, hash & metadata helpers (matching EenkCore) ────────────── */
 
@@ -656,6 +658,7 @@
         paragraphs: c.paragraphs || [],
         website: c.website || '',
         thumbnailUrl: c.thumbnailUrl || '',
+        thumbDataUrl: (local && local.thumbDataUrl) || '',
         coverBitmap: (local && local.coverBitmap) || null,
         inCatalog: true,
         catalogEntry: c,
@@ -686,6 +689,7 @@
         paragraphs: [],
         website: '',
         thumbnailUrl: '',
+        thumbDataUrl: (local && local.thumbDataUrl) || '',
         coverBitmap: (local && local.coverBitmap) || null,
         inCatalog: false,
         catalogEntry: null,
@@ -969,7 +973,7 @@
   async function fetchMediaThumbnailStreaming(url, options) {
     const opts = options || {};
     const fn = getFetch(opts.fetchFn);
-    const maxBytes = opts.maxBytes || MAX_PROBE_MEDIA_PREFIX_BYTES;
+    const maxBytes = opts.maxBytes || MAX_PROBE_MEDIA_BYTES;
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const res = await fn(url, controller ? { signal: controller.signal } : undefined);
     if (!res.ok) return null;
@@ -1107,10 +1111,19 @@
     const fn = getFetch(opts.fetchFn);
     const needMeta = opts.needMeta !== false;
     const needMedia = opts.needMedia !== false;
-    const out = { probed: true, title: '', author: '', fontName: '', coverBitmap: null };
+    const maxMediaBytes = opts.maxMediaBytes || MAX_PROBE_MEDIA_BYTES;
+    const out = {
+      metaProbed: false,
+      mediaProbed: false,
+      title: '',
+      author: '',
+      fontName: '',
+      coverBitmap: null,
+    };
 
     let binPath = null;
     let mediaPath = null;
+    let mediaSize = 0;
 
     if (installedItem.isDirectory) {
       const children = await listDir(installedItem.path, fn);
@@ -1122,6 +1135,7 @@
           binPath = installedItem.path + '/' + c.name;
         } else if (low.endsWith('.media') && !mediaPath) {
           mediaPath = installedItem.path + '/' + c.name;
+          mediaSize = c.size || 0;
         }
       }
     } else if (/\.bin$/i.test(installedItem.name)) {
@@ -1129,27 +1143,41 @@
       mediaPath = installedItem.path.replace(/\.bin$/i, '.media');
     }
 
-    if (needMeta && binPath) {
-      try {
-        const hdr = await readResponsePrefix('/download?path=' + encodeURIComponent(binPath), 128, fn);
-        if (hdr) {
-          const meta = parseStoryMetadata(hdr);
-          if (meta) {
-            out.title = meta.title;
-            out.author = meta.author;
-            out.fontName = meta.fontName;
+    if (needMeta) {
+      out.metaProbed = true;
+      if (binPath) {
+        try {
+          const hdr = await readResponsePrefix('/download?path=' + encodeURIComponent(binPath), 128, fn);
+          if (hdr) {
+            const meta = parseStoryMetadata(hdr);
+            if (meta) {
+              out.title = meta.title;
+              out.author = meta.author;
+              out.fontName = meta.fontName;
+            }
           }
-        }
-      } catch (_) {}
+        } catch (_) {}
+      }
     }
 
-    if (needMedia && mediaPath) {
-      try {
-        out.coverBitmap = await fetchMediaThumbnailStreaming(
-          '/download?path=' + encodeURIComponent(mediaPath),
-          { fetchFn: fn, maxBytes: MAX_PROBE_MEDIA_PREFIX_BYTES }
-        );
-      } catch (_) {}
+    if (needMedia) {
+      if (!mediaPath) {
+        out.mediaProbed = true;
+      } else if (mediaSize === 0 || mediaSize <= maxMediaBytes) {
+        // Only mark mediaProbed when we actually attempted within the full cap
+        // or found a thumbnail; large files skipped during greedy pass stay eligible on expand.
+        try {
+          out.coverBitmap = await fetchMediaThumbnailStreaming(
+            '/download?path=' + encodeURIComponent(mediaPath),
+            { fetchFn: fn, maxBytes: maxMediaBytes }
+          );
+          if (out.coverBitmap || maxMediaBytes >= MAX_PROBE_MEDIA_BYTES) {
+            out.mediaProbed = true;
+          }
+        } catch (_) {
+          if (maxMediaBytes >= MAX_PROBE_MEDIA_BYTES) out.mediaProbed = true;
+        }
+      }
     }
 
     return out;
@@ -1371,12 +1399,73 @@
     return node;
   }
 
+  function coverToDataUrl(cover) {
+    if (!cover || typeof document === 'undefined') return '';
+    try {
+      const canvas = document.createElement('canvas');
+      render1BitCoverToCanvas(canvas, cover);
+      return canvas.toDataURL('image/png');
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function loadPersistedLocalMeta() {
+    try {
+      if (typeof localStorage === 'undefined') return {};
+      const raw = localStorage.getItem(LOCAL_META_STORAGE_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return {};
+      const out = {};
+      const keys = Object.keys(parsed);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const v = parsed[k];
+        if (!v || typeof v !== 'object') continue;
+        out[k] = {
+          metaProbed: !!v.title,
+          mediaProbed: !!v.thumbDataUrl,
+          title: typeof v.title === 'string' ? v.title : '',
+          author: typeof v.author === 'string' ? v.author : '',
+          fontName: typeof v.fontName === 'string' ? v.fontName : '',
+          thumbDataUrl: typeof v.thumbDataUrl === 'string' ? v.thumbDataUrl : '',
+          coverBitmap: null,
+        };
+      }
+      return out;
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function savePersistedLocalMeta(localMeta) {
+    try {
+      if (typeof localStorage === 'undefined') return;
+      const compact = {};
+      const keys = Object.keys(localMeta).slice(-40);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const v = localMeta[k];
+        if (!v || (!v.title && !v.thumbDataUrl)) continue;
+        compact[k] = {
+          title: v.title || '',
+          author: v.author || '',
+          fontName: v.fontName || '',
+          thumbDataUrl: v.thumbDataUrl || '',
+        };
+      }
+      localStorage.setItem(LOCAL_META_STORAGE_KEY, JSON.stringify(compact));
+    } catch (_) {}
+  }
+
   function mountPlugin(container, api) {
     injectStyles();
 
     const state = {
       collapsed: false,
       busy: false,
+      greedyRunning: false,
       filter: 'installed', // installed | catalog | all
       userPickedFilter: false,
       installed: [],
@@ -1385,13 +1474,31 @@
       catalog: [],
       catalogState: 'idle', // idle | loading | ready | error
       catalogError: '',
-      localMeta: {}, // folderName -> { probed, title, author, fontName, coverBitmap }
+      localMeta: loadPersistedLocalMeta(),
       probingNames: new Set(),
       brokenImgUrls: new Set(),
       expandedIds: new Set(),
       confirmDeletePath: null,
       installingSlug: null,
     };
+
+    function updateLocalMeta(folderName, patch) {
+      const prev = state.localMeta[folderName] || {};
+      const next = Object.assign({}, prev, patch);
+      if (patch.coverBitmap && !patch.thumbDataUrl) {
+        const url = coverToDataUrl(patch.coverBitmap);
+        if (url) next.thumbDataUrl = url;
+      }
+      state.localMeta[folderName] = next;
+      savePersistedLocalMeta(state.localMeta);
+    }
+
+    function clearLocalMeta(folderName) {
+      if (state.localMeta[folderName]) {
+        delete state.localMeta[folderName];
+        savePersistedLocalMeta(state.localMeta);
+      }
+    }
 
     const fileInput = el('input', {
       type: 'file',
@@ -1469,6 +1576,11 @@
         return box;
       }
 
+      if (story.thumbDataUrl) {
+        box.appendChild(el('img', { src: story.thumbDataUrl, alt: '' }));
+        return box;
+      }
+
       if (story.thumbnailUrl && !state.brokenImgUrls.has(story.thumbnailUrl)) {
         const img = el('img', {
           src: story.thumbnailUrl,
@@ -1488,38 +1600,87 @@
       return box;
     }
 
-    async function maybeProbeStory(story) {
+    async function maybeProbeStory(story, options) {
+      const opts = options || {};
       if (!story.isInstalled || !story.installedItem || state.busy) return;
       const folderName = story.installedItem.name;
       const existing = state.localMeta[folderName];
-      if (existing && existing.probed) return;
       if (state.probingNames.has(folderName)) return;
 
-      const needMeta = !story.inCatalog && !(existing && existing.title);
+      const needMeta = !story.inCatalog && !(existing && (existing.metaProbed || existing.title));
       const hasWorkingCatalogImg =
         !!story.thumbnailUrl && !state.brokenImgUrls.has(story.thumbnailUrl);
-      const needMedia = !hasWorkingCatalogImg && !(existing && existing.coverBitmap);
+      const hasLocalThumb = !!(existing && (existing.coverBitmap || existing.thumbDataUrl));
+      const maxMediaBytes = opts.maxMediaBytes || MAX_PROBE_MEDIA_BYTES;
+      const needMedia =
+        !hasWorkingCatalogImg && !hasLocalThumb && !(existing && existing.mediaProbed);
       if (!needMeta && !needMedia) return;
 
       state.probingNames.add(folderName);
-      renderList();
+      if (!opts.silent) renderList();
       try {
         const probed = await probeInstalledStoryOnSd(story.installedItem, {
           needMeta,
           needMedia,
+          maxMediaBytes,
         });
-        state.localMeta[folderName] = Object.assign({}, existing || {}, {
-          probed: true,
+        updateLocalMeta(folderName, {
+          metaProbed: (existing && existing.metaProbed) || probed.metaProbed,
+          mediaProbed: (existing && existing.mediaProbed) || probed.mediaProbed,
           title: probed.title || (existing && existing.title) || '',
           author: probed.author || (existing && existing.author) || '',
           fontName: probed.fontName || (existing && existing.fontName) || '',
           coverBitmap: probed.coverBitmap || (existing && existing.coverBitmap) || null,
         });
       } catch (_) {
-        state.localMeta[folderName] = Object.assign({}, existing || {}, { probed: true });
+        updateLocalMeta(folderName, {
+          metaProbed: (existing && existing.metaProbed) || needMeta,
+          mediaProbed:
+            (existing && existing.mediaProbed) ||
+            (needMedia && maxMediaBytes >= MAX_PROBE_MEDIA_BYTES),
+        });
       } finally {
         state.probingNames.delete(folderName);
         renderAll();
+      }
+    }
+
+    /**
+     * Sequentially prefetch tiny 128-byte .bin headers (and small <=128 KB .media
+     * covers) for non-catalog installed stories so real titles/authors appear
+     * immediately without waiting to expand each row.
+     */
+    async function runGreedyMetaScan() {
+      if (state.greedyRunning || state.busy) return;
+      state.greedyRunning = true;
+      try {
+        const snapshot = mergeStoryEntries({
+          installed: state.installed,
+          catalog: state.catalog,
+          saves: state.saves,
+          localMeta: state.localMeta,
+        });
+        for (let i = 0; i < snapshot.length; i++) {
+          if (state.busy) break;
+          const story = snapshot[i];
+          if (!story.isInstalled || !story.installedItem) continue;
+          const folderName = story.installedItem.name;
+          const existing = state.localMeta[folderName];
+          const needMeta = !story.inCatalog && !(existing && (existing.metaProbed || existing.title));
+          const hasCatalogImg =
+            !!story.thumbnailUrl && !state.brokenImgUrls.has(story.thumbnailUrl);
+          const hasLocalThumb = !!(existing && (existing.coverBitmap || existing.thumbDataUrl));
+          const needSmallMedia =
+            !story.inCatalog && !hasCatalogImg && !hasLocalThumb && !(existing && existing.mediaProbed);
+          if (!needMeta && !needSmallMedia) continue;
+
+          await maybeProbeStory(story, {
+            maxMediaBytes: GREEDY_MEDIA_MAX_BYTES,
+            silent: true,
+          });
+        }
+      } finally {
+        state.greedyRunning = false;
       }
     }
 
@@ -1847,7 +2008,7 @@
       renderList();
     }
 
-    async function refreshInstalled() {
+    async function refreshInstalled(triggerGreedy) {
       try {
         const items = await listDir(STORIES_DIR);
         state.installed = items
@@ -1874,6 +2035,7 @@
         state.filter = 'catalog';
       }
       renderAll();
+      if (triggerGreedy !== false) runGreedyMetaScan();
     }
 
     async function loadCatalog(allowRelay) {
@@ -1899,6 +2061,7 @@
       showBanner('info', 'Removing ' + displayName + '…');
       try {
         await deletePathRecursive(fullPath, isDirectory);
+        clearLocalMeta(fullPath.split('/').pop() || '');
         showBanner('ok', 'Removed "' + displayName + '" from ' + STORIES_DIR + '/');
         await refreshInstalled();
       } catch (err) {
@@ -1920,12 +2083,13 @@
           onProgress: (p) => showBanner('info', p.label, p.pct),
         });
         if (res.coverBitmap) {
-          state.localMeta[res.folderName] = {
-            probed: true,
+          updateLocalMeta(res.folderName, {
+            metaProbed: true,
+            mediaProbed: true,
             title: res.title,
             author: res.author,
             coverBitmap: res.coverBitmap,
-          };
+          });
         }
         showBanner(
           'ok',
@@ -1981,13 +2145,14 @@
             const res = await installPreparedStory(pkg, {
               onProgress: (p) => showBanner('info', prefix + pkg.title + ': ' + p.label, p.pct),
             });
-            state.localMeta[res.folderName] = {
-              probed: true,
+            updateLocalMeta(res.folderName, {
+              metaProbed: true,
+              mediaProbed: true,
               title: pkg.title,
               author: pkg.author,
               fontName: pkg.fontName,
               coverBitmap: pkg.coverBitmap || null,
-            };
+            });
             succeeded.push(res.title);
           } catch (err) {
             failed.push(file.name + ': ' + err.message);
@@ -2012,13 +2177,14 @@
             const res = await installPreparedStory(pkg, {
               onProgress: (p) => showBanner('info', prefix + pkg.title + ': ' + p.label, p.pct),
             });
-            state.localMeta[res.folderName] = {
-              probed: true,
+            updateLocalMeta(res.folderName, {
+              metaProbed: true,
+              mediaProbed: true,
               title: pkg.title,
               author: pkg.author,
               fontName: pkg.fontName,
               coverBitmap: pkg.coverBitmap || null,
-            };
+            });
             succeeded.push(res.title);
           } catch (err) {
             failed.push(err.message);
@@ -2114,8 +2280,10 @@
     );
 
     renderAll();
-    refreshInstalled();
-    loadCatalog(false);
+    Promise.all([
+      refreshInstalled(false).catch(() => {}),
+      loadCatalog(false).catch(() => {}),
+    ]).then(() => runGreedyMetaScan());
   }
 
   /* ── Registration & exports ─────────────────────────────────────────── */

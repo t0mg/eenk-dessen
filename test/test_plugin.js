@@ -453,6 +453,49 @@ async function run() {
   assert.strictEqual(mediaStream3.stats().aborted, true);
   assert.ok(mediaStream3.stats().bytesServed <= 8192);
 
+  // 7b-5: Lone Wolf / Freeway Warrior style ~600 KB .media (illustrations first, @thumbnail at the end):
+  //   - greedy probe (maxMediaBytes = 128KB) reads .bin metadata, skips 600KB .media (mediaProbed=false)
+  //   - expand probe (default 2MB cap) streams .media and decodes @thumbnail cleanly (mediaProbed=true)
+  let bigMediaDownloads = 0;
+  const lwFetch = async (url, init) => {
+    if (url === '/api/files?path=%2Fstories%2Flone_wolf') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [
+          { name: 'story.bin', isDirectory: false, size: hugeBin.length },
+          { name: 'story.media', isDirectory: false, size: bigMediaLate.length },
+        ],
+      };
+    }
+    if (url.endsWith('story.bin')) {
+      return makeChunkedStreamFetch(hugeBin, 4096).fetchFn(url, init);
+    }
+    if (url.endsWith('story.media')) {
+      bigMediaDownloads++;
+      return makeChunkedStreamFetch(bigMediaLate, 16384).fetchFn(url, init);
+    }
+    throw new Error('Unexpected lwFetch: ' + url);
+  };
+  const lwItem = { name: 'lone_wolf', path: '/stories/lone_wolf', isDirectory: true, size: 0 };
+  const greedyRes = await plugin.probeInstalledStoryOnSd(lwItem, {
+    fetchFn: lwFetch,
+    maxMediaBytes: 128 * 1024,
+  });
+  assert.strictEqual(greedyRes.title, 'Panique à Mandonez');
+  assert.strictEqual(greedyRes.metaProbed, true);
+  assert.strictEqual(greedyRes.mediaProbed, false);
+  assert.strictEqual(bigMediaDownloads, 0, 'greedy pass must skip >128KB .media without downloading it');
+
+  const expandRes = await plugin.probeInstalledStoryOnSd(lwItem, {
+    fetchFn: lwFetch,
+    needMeta: false,
+    needMedia: true,
+  });
+  assert.strictEqual(bigMediaDownloads, 1);
+  assert.strictEqual(expandRes.mediaProbed, true);
+  assert.deepStrictEqual(expandRes.coverBitmap.data, thumbPixels);
+
   // 8. CrossPoint HTTP install flow (mkdir name+path, upload ?path=&overwrite=1)
   const uploadedFiles = {};
   const mockFetch = async (url, init = {}) => {
