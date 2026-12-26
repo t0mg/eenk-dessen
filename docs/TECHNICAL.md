@@ -13,6 +13,19 @@ This document covers the architecture, hardware requirements, build system, test
 
 ---
 
+## Design & Integration Guidelines
+
+`eenk-dessen` is intentionally built to abide by both upstream ecosystem standards so it feels native on the reader and integrates cleanly into CrossPoint's community distribution:
+
+- **[`dessen` App Design Guidelines](https://github.com/Free-Ink/dessen/blob/main/docs/writing-apps.md#screen-standards)** (and [`drawing-icons.md`](https://github.com/Free-Ink/dessen/blob/main/docs/drawing-icons.md)):
+  - Preserves a visible way out on every screen (back arrow / `dsn_back_button`), consistent top-bar navigation, and full parity across button-only, touch-only, and hybrid devices.
+  - Adapts `eenk`'s neubrutalist high-contrast monochrome visual identity to `dessen`'s e-ink screen standards, refresh constraints, firmware lifecycle events (sleep/wake auto-resume, `DSN_ERR_CANCELLED` handling), and board capability gating (`"requires": ["psram"]`).
+- **[CrossPoint Community Plugin Hub Guidelines](https://github.com/crosspoint-reader/crosspoint-plugin-hub/blob/main/PLUGIN_HUB_CONTRACT.md)** (and [`BUILD_AND_PUBLISH_EXTENSIONS.md`](https://github.com/crosspoint-reader/crosspoint-plugin-hub/blob/main/docs/BUILD_AND_PUBLISH_EXTENSIONS.md)):
+  - Follows the standalone direct-child `eenk.crosspoint-plugin/` payload contract (`name`, `MAJOR.MINOR.PATCH` `version`, explicit FAT-safe `files` allowlist, `compatibility` metadata, installable `README.md`, and on-device `DETAILS.md`), enforced in CI by [`tools/check_hub_contract.py`](../tools/check_hub_contract.py).
+  - Remains installation-path agnostic (`dsn_fs_app_dir()` on-device; `api.dir` / `api.pluginFile()` in `plugin.js`), styles its `/files` WebUI panel with CrossPoint's native theme tokens, uses only documented firmware/WebUI APIs, and preserves user saves and preferences across in-place plugin updates.
+
+---
+
 ## Architecture & Implementation Details
 
 ### Ink Runtime (`EenkCore` + `inkcpp`)
