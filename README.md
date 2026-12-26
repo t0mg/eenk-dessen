@@ -98,8 +98,9 @@ For hardware/PSRAM details, renderer architecture, building from source, running
 
 ## Credits
 
+- **[eenk](https://github.com/t0mg/eenk)** — provides `EenkCore` (shared story metadata, markup, paging, save/checkpoint, and package planning engine).
 - **[inkle](https://www.inklestudios.com/ink/)** — creators of the Ink narrative scripting language (and *PSYPHON* & *The Intercept*, featured in the screenshots alongside *Love is like sinking into a pinpoint black hole* by Anthony W. Eichenlaub, *Let That SINK In!* by Holly Maley, and *Row, Row, Row* by John Hedge).
-- **[inkcpp](https://github.com/jbenden/inkcpp)** ([`t0mg/inkcpp`](https://github.com/t0mg/inkcpp)) — C++ runtime for compiled Ink stories.
+- **[inkcpp](https://github.com/jbenda/inkcpp/)** — C++ runtime for compiled Ink stories.
 - **[Free-Ink / dessen](https://github.com/Free-Ink/dessen)** & **[freeink-sdk](https://github.com/Free-Ink/freeink-sdk)** — sandboxed RV32IM runtime and e-ink SDK powering native CrossPoint apps.
 - **[CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader)** & **[CrossPoint Plugin Hub](https://github.com/crosspoint-reader/crosspoint-plugin-hub)** — open-source e-reader firmware, WebUI, and community plugin ecosystem.
 - **[Literata](https://github.com/googlefonts/literata)** (TypeTogether, SIL OFL) — bundled serif typeface.
