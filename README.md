@@ -2,11 +2,14 @@
 
 **Play free interactive fiction stories on your e-reader.**
 
-**eenk** brings [Ink](https://www.inklestudios.com/ink/) interactive fiction — branching narrative games with custom typography, illustrations, and saves — to e-paper readers running [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader).
+**eenk** brings [Ink](https://www.inklestudios.com/ink/) interactive fiction (branching narrative games) to e-paper readers running [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader). This project is a [dessen](https://github.com/Free-Ink/dessen) app port of the [standalone eenk firmware](https://github.com/t0mg/eenk).
 
-> **PSRAM required:** Running the Ink engine as a CrossPoint plugin requires a **PSRAM-equipped reader** (ESP32-S3 with PSRAM, 4 MiB app budget):
-> - **Supported:** Xteink X4 Pro, Xteink X4 Classic, Seeed Studio reTerminal Sticky, BOOX Picco, EEGOREAD A4, and other PSRAM-equipped CrossPoint devices.
-> - **Not supported as a plugin:** Non-PSRAM ESP32-C3 readers (**Xteink X3** and **Xteink X4**) — use the standalone [eenk firmware](https://github.com/t0mg/eenk) on those devices instead.
+> [!IMPORTANT]
+> **Requirements**
+> - **Dessen-enabled CrossPoint firmware:** Standard CrossPoint releases do not yet ship the experimental [dessen](https://github.com/Free-Ink/dessen) app runtime. Until it reaches a stable release, you need a firmware build from CrossPoint's [`develop` branch](https://github.com/crosspoint-reader/crosspoint-reader/tree/develop) (or another `dessen`-enabled CrossPoint build).
+> - **PSRAM-equipped reader** (ESP32-S3 with PSRAM, 4 MiB app budget):
+>   - **Supported:** Xteink X4 Pro, Xteink X4 Classic, Seeed Studio reTerminal Sticky, BOOX Picco, EEGOREAD A4, and other PSRAM-equipped CrossPoint devices.
+>   - **Not supported as a plugin:** Non-PSRAM ESP32-C3 readers (**Xteink X3** and **Xteink X4**) — use the standalone [eenk firmware](https://github.com/t0mg/eenk) on those devices instead.
 
 <table>
   <tr>

@@ -7,8 +7,8 @@ This document covers the architecture, hardware requirements, build system, test
 ## Hardware & Runtime Requirements
 
 - **PSRAM-equipped reader** (`"requires": ["psram"]`): Xteink X4 Pro, Xteink X4 Classic, Seeed reTerminal Sticky, BOOX Picco, EEGOREAD A4, etc.
-  - Non-PSRAM ESP32-C3 boards (Xteink X3 / X4) cap `dessen` apps at 128 KB total RAM, which cannot hold `inkcpp` (~344 KB RV32IM binary) plus a story heap. Use the dedicated [eenk firmware](https://github.com/t0mg/eenk) on those devices.
-- **CrossPoint firmware** with `dessen` RV32IM plugin support enabled (`Settings → Connectivity → Plugins`).
+  - Non-PSRAM ESP32-C3 boards (Xteink X3 / X4) cap `dessen` apps at 128 KB total RAM, which cannot hold `inkcpp` (~350 KB RV32IM binary) plus a story heap. Use the dedicated [eenk firmware](https://github.com/t0mg/eenk) on those devices.
+- **`dessen`-enabled CrossPoint firmware** (`Settings → Connectivity → Plugins`): standard CrossPoint stable releases do not include `dessen` yet — build from CrossPoint's [`develop` branch](https://github.com/crosspoint-reader/crosspoint-reader/tree/develop) (or use a `dessen`-enabled build).
 - Compiled to **100% pure uncompressed RV32IM** (`DVM_RVC=0` compatible, no RVC/RV32F/RV32A/CSR/FENCE.I), verified automatically on every build by [`tools/verify_isa.py`](../tools/verify_isa.py).
 
 ---
@@ -115,8 +115,8 @@ make size
 
 | Build Target | `APP_MEM` | Binary Size | Purpose |
 |---|---|---|---|
-| `make` (default) | 1 MiB (`1048576`) | ~344 KB (pure RV32IM) | Matches `dessen`'s desktop runner (`host/Session.cpp`) |
-| `make device` | 4 MiB (`4194304`) | ~344 KB + 332 KB bundled fonts + 83 KB `plugin.js` | Matches CrossPoint's `BOARD_HAS_PSRAM` cap (`DessenAppActivity.h`) |
+| `make` (default) | 1 MiB (`1048576`) | ~350 KB (pure RV32IM) | Matches `dessen`'s desktop runner (`host/Session.cpp`) |
+| `make device` | 4 MiB (`4194304`) | ~350 KB + 332 KB bundled fonts + 89 KB `plugin.js` | Matches CrossPoint's `BOARD_HAS_PSRAM` cap (`DessenAppActivity.h`) |
 
 ### Golden Screenshots
 
