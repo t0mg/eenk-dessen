@@ -6,4 +6,5 @@ build/
 !test/fixtures/**/*.bin
 *.map
 *.png
+!docs/screenshots/*.png
 test/staging/

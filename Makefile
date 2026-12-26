@@ -7,6 +7,7 @@
 #   make verify-isa   Assert every instruction in build/eenk.elf is legal RV32IM
 #   make size         Show ELF section sizes and binary footprint
 #   make test         Run smoke tests in the desktop runner (with PNG snapshot)
+#   make screenshots  Generate deterministic e-ink screenshots in docs/screenshots/
 #   make clean        Remove build artifacts
 
 DESSEN_DIR  ?= deps/dessen
@@ -112,7 +113,7 @@ OBJS := $(patsubst %.S,$(OUT)/obj/%.o,$(APP_ASM_SRCS)) \
 
 RUNNER := $(DESSEN_DIR)/build/dessen
 
-.PHONY: all runner verify-isa size device test clean
+.PHONY: all runner verify-isa size device test screenshots clean
 
 all: $(OUT)/eenk.bin
 
@@ -178,6 +179,9 @@ device: $(OUT)/eenk-device.elf
 
 test: $(OUT)/eenk.bin verify-isa runner
 	bash test/run_tests.sh
+
+screenshots: $(OUT)/eenk.bin runner
+	bash tools/gen_screenshots.sh
 
 clean:
 	rm -rf $(OUT)
