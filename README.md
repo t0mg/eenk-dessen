@@ -4,6 +4,10 @@
 
 **eenk** brings [Ink](https://www.inklestudios.com/ink/) interactive fiction — branching narrative games with custom typography, illustrations, and saves — to e-paper readers running [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader).
 
+> **PSRAM required:** Running the Ink engine as a CrossPoint plugin requires a **PSRAM-equipped reader** (ESP32-S3 with PSRAM, 4 MiB app budget):
+> - **Supported:** Xteink X4 Pro, Xteink X4 Classic, Seeed Studio reTerminal Sticky, BOOX Picco, EEGOREAD A4, and other PSRAM-equipped CrossPoint devices.
+> - **Not supported as a plugin:** Non-PSRAM ESP32-C3 readers (**Xteink X3** and **Xteink X4**) — use the standalone [eenk firmware](https://github.com/t0mg/eenk) on those devices instead.
+
 <table>
   <tr>
     <td align="center"><img src="docs/screenshots/library.png" alt="Story Library" width="240" /><br /><sub><b>Story Library</b></sub></td>
@@ -17,8 +21,6 @@
 ## What is eenk?
 
 [eenk](https://t0mg.github.io/eenk/) ([GitHub](https://github.com/t0mg/eenk)) is a free, open-source interactive fiction player built for e-ink screens. Instead of flashing a dedicated firmware, this **CrossPoint plugin** runs right alongside your ebooks — open it from **Home → Plugins**, play a few turns, and return to your library anytime.
-
-> **Device compatibility:** Works on PSRAM-equipped CrossPoint readers (such as the Xteink X4 Pro, Xteink X4 Classic, Seeed reTerminal Sticky, BOOX Picco, and EEGOREAD A4). Using an Xteink X3 or X4 without PSRAM? Check out the standalone [eenk firmware](https://github.com/t0mg/eenk).
 
 ## What you can do
 
@@ -91,3 +93,18 @@ Want to create your own interactive fiction or convert classic gamebooks for you
 ## Technical Details & Development
 
 For hardware/PSRAM details, renderer architecture, building from source, running tests, golden screenshots, and repository layout, see **[docs/TECHNICAL.md](docs/TECHNICAL.md)**.
+
+---
+
+## Credits
+
+- **[inkle](https://www.inklestudios.com/ink/)** — creators of the Ink narrative scripting language (and *PSYPHON* & *The Intercept*, featured in the screenshots alongside *Love is like sinking into a pinpoint black hole* by Anthony W. Eichenlaub, *Let That SINK In!* by Holly Maley, and *Row, Row, Row* by John Hedge).
+- **[inkcpp](https://github.com/jbenden/inkcpp)** ([`t0mg/inkcpp`](https://github.com/t0mg/inkcpp)) — C++ runtime for compiled Ink stories.
+- **[Free-Ink / dessen](https://github.com/Free-Ink/dessen)** & **[freeink-sdk](https://github.com/Free-Ink/freeink-sdk)** — sandboxed RV32IM runtime and e-ink SDK powering native CrossPoint apps.
+- **[CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader)** & **[CrossPoint Plugin Hub](https://github.com/crosspoint-reader/crosspoint-plugin-hub)** — open-source e-reader firmware, WebUI, and community plugin ecosystem.
+- **[Literata](https://github.com/googlefonts/literata)** (TypeTogether, SIL OFL) — bundled serif typeface.
+- **[miniz](https://github.com/richgel999/miniz)** — DEFLATE decompression used to unpack `.eenk` story packages on-device.
+
+## License
+
+Released under the [MIT License](LICENSE). Third-party submodules, fonts, and libraries remain under their respective licenses.

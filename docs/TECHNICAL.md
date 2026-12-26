@@ -134,6 +134,7 @@ After UI changes, run `make screenshots` and check `git diff docs/screenshots/` 
 ```text
 ├── .github/
 │   └── workflows/              # CI build/test & automated GitHub Release workflows
+├── LICENSE                     # MIT License
 ├── Makefile
 ├── eenk.crosspoint-plugin/     # CrossPoint Plugin Hub installable payload
 │   ├── manifest.json           # Plugin metadata (name="eenk", mount="files", requires=["psram"])
