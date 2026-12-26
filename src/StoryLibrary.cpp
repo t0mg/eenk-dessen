@@ -4,6 +4,7 @@
 #include "NeuUi.h"
 #include "PerfLog.h"
 #include "SettingsModal.h"
+#include "StoryCatalog.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -256,6 +257,59 @@ void scanRoot(const char* root, std::vector<StoryEntry>& out) {
   }
 }
 
+void scanAppDirStories(std::vector<StoryEntry>& out) {
+  const std::string dir = appDir();
+  if (dir.empty()) return;
+  std::vector<std::string> entries;
+  if (!listDir(dir.c_str(), entries)) return;
+
+  for (const auto& name : entries) {
+    if (name.empty() || name[0] == '.' || name.back() == '/') continue;
+    if (!hasBinExt(name)) continue;
+    if (name == "app.bin" || name == "eenk_dl_tmp.bin") continue;
+    const std::string fullPath = dir + "/" + name;
+
+    // Require a valid "eenk" StoryMetadata header so host/plugin binaries are never listed.
+    uint8_t hdr[16];
+    const int got = dsn_fs_read_at(fullPath.c_str(), static_cast<int>(fullPath.size()),
+                                   0, hdr, static_cast<int>(sizeof(hdr)));
+    if (got < 8 || !eenk::StoryMetadata::hasHeader(hdr, static_cast<size_t>(got))) continue;
+
+    StoryEntry entry;
+    if (probeStoryEntry(fullPath, entry)) {
+      bool dup = false;
+      for (const auto& existing : out) {
+        if (existing.title == entry.title && existing.author == entry.author) {
+          dup = true;
+          break;
+        }
+      }
+      if (!dup) out.push_back(std::move(entry));
+    }
+  }
+}
+
+struct EmptyCtaBox {
+  int x = 0;
+  int y = 0;
+  int w = 0;
+  int h = 0;
+  bool contains(int px, int py) const {
+    return px >= x && px < x + w && py >= y && py < y + h;
+  }
+};
+
+EmptyCtaBox computeEmptyCta(const dsn_device_info& dev, int textBlockBottomY) {
+  const int w = dev.width;
+  const int bodyH = dsn_line_height(DSN_FONT_BODY);
+  EmptyCtaBox b;
+  b.w = std::min(w - neu::kGutter * 2 - kShadowOff, 340);
+  b.h = std::max(54, bodyH + 22);
+  b.x = (w - b.w - kShadowOff) / 2;
+  b.y = textBlockBottomY + 24;
+  return b;
+}
+
 }  // namespace
 
 void StoryLibrary::scan() {
@@ -267,6 +321,7 @@ void StoryLibrary::scan() {
   if (_entries.empty()) {
     scanRoot("/eenk", _entries);
   }
+  scanAppDirStories(_entries);
   std::sort(_entries.begin(), _entries.end(), [](const StoryEntry& a, const StoryEntry& b) {
     return a.title < b.title;
   });
@@ -360,12 +415,31 @@ void StoryLibrary::draw(const dsn_device_info& dev, int selected, int pageOffset
   const int bottomLimit = h - static_cast<int>(dev.hint_height) - 24;
 
   if (_entries.empty()) {
-    const int midY = contentTop + (bottomLimit - contentTop) / 2 - bodyH;
-    drawTextClamped(neu::kGutter, midY, w - neu::kGutter * 2, bodyH, "No stories found",
+    const int textW = w - neu::kGutter * 2 - 24;
+    const auto helpLines = wrapTitleLines(
+        "Browse the Story Catalog over Wi-Fi, or upload .eenk files in CrossPoint's File Manager.",
+        textW, DSN_FONT_SMALL, 0, 4);
+    const int helpH = static_cast<int>(helpLines.size()) * (smallH + 4);
+    const int ctaH = std::max(54, bodyH + 22);
+    const int totalBlockH = bodyH + 10 + helpH + 24 + ctaH + kShadowOff;
+    int ty = contentTop + std::max(24, (bottomLimit - contentTop - totalBlockH) / 2);
+
+    drawTextClamped(neu::kGutter + 12, ty, textW, bodyH, "No stories yet",
                     DSN_FONT_BODY, DSN_ALIGN_CENTER, DSN_TEXT_BOLD);
-    drawTextClamped(neu::kGutter, midY + bodyH + 8, w - neu::kGutter * 2, smallH,
-                    "Add .bin stories to /stories/ on your SD card.",
-                    DSN_FONT_SMALL, DSN_ALIGN_CENTER, 0);
+    ty += bodyH + 10;
+    for (const auto& hl : helpLines) {
+      drawTextClamped(neu::kGutter + 12, ty, textW, smallH, hl,
+                      DSN_FONT_SMALL, DSN_ALIGN_CENTER, 0);
+      ty += smallH + 4;
+    }
+
+    const EmptyCtaBox cta = computeEmptyCta(dev, ty);
+    neu::drawPrimaryButton(cta.x, cta.y, cta.w, cta.h, "Browse Story Catalog", kShadowOff);
+
+    static const char kEmptyHints[] = "Exit\nCatalog\n\n";
+    dsn_button_hints(kEmptyHints, static_cast<int>(sizeof(kEmptyHints) - 1));
+    dsn_refresh();
+    return;
   } else {
     if (pageOffset > 0) {
       neu::drawUpTriangle(w / 2, 8 + barH + 5);
@@ -456,9 +530,11 @@ void StoryLibrary::draw(const dsn_device_info& dev, int selected, int pageOffset
 
 namespace {
 
-void runLibraryMenu(const dsn_device_info& dev, AppSettings& settings) {
-  static const char* const kItems[] = {"Settings", "About & Help"};
-  constexpr int kCount = 2;
+CatalogResult runLibraryMenu(const dsn_device_info& dev, AppSettings& settings,
+                             const std::vector<StoryEntry>& entries) {
+  static const char* const kItems[] = {"Story Catalog", "Settings", "About & Help"};
+  constexpr int kCount = 3;
+  CatalogResult catRes{};
 
   const int bodyH = dsn_line_height(DSN_FONT_BODY);
   const int barH = bodyH + 16;
@@ -498,7 +574,7 @@ void runLibraryMenu(const dsn_device_info& dev, AppSettings& settings) {
   for (;;) {
     const unsigned ev = dsn_wait_event();
     const unsigned type = DSN_EV_TYPE(ev);
-    if (type == DSN_EV_BACK) return;
+    if (type == DSN_EV_BACK) return catRes;
     if (type == DSN_EV_PREV && sel > 0) {
       --sel;
       drawMenu();
@@ -510,7 +586,7 @@ void runLibraryMenu(const dsn_device_info& dev, AppSettings& settings) {
       if (type == DSN_EV_TAP) {
         const int tx = static_cast<int>(DSN_EV_X(ev));
         const int ty = static_cast<int>(DSN_EV_Y(ev));
-        if (!modal.contains(tx, ty)) return;
+        if (!modal.contains(tx, ty)) return catRes;
         pick = -1;
         for (int i = 0; i < kCount; ++i) {
           const int y = modal.innerY + i * rowH;
@@ -524,8 +600,10 @@ void runLibraryMenu(const dsn_device_info& dev, AppSettings& settings) {
       }
 
       if (pick == 0) {
-        runSettingsModal(dev, settings, bounds);
+        return runStoryCatalog(dev, entries);
       } else if (pick == 1) {
+        runSettingsModal(dev, settings, bounds);
+      } else if (pick == 2) {
         runHelpModal(dev, bounds);
       }
       drawMenu();
@@ -548,6 +626,21 @@ int StoryLibrary::run(const dsn_device_info& dev, AppSettings& settings, int ini
   const int perPage = rowsPerPage(dev);
   int pageOffset = _entries.empty() ? 0 : (selected / perPage) * perPage;
 
+  auto refreshAfterCatalog = [&](const CatalogResult& cr) {
+    if (!cr.installedAny) return;
+    scan();
+    selected = 0;
+    if (!cr.lastInstalledBinPath.empty()) {
+      for (size_t i = 0; i < _entries.size(); ++i) {
+        if (_entries[i].binPath == cr.lastInstalledBinPath) {
+          selected = static_cast<int>(i);
+          break;
+        }
+      }
+    }
+    pageOffset = _entries.empty() ? 0 : (selected / perPage) * perPage;
+  };
+
   draw(dev, selected, pageOffset);
 
   for (;;) {
@@ -561,7 +654,8 @@ int StoryLibrary::run(const dsn_device_info& dev, AppSettings& settings, int ini
 
     // Long-press Confirm or tapping top-right ≡ opens the centered halftoned Library Menu.
     if (type == DSN_EV_CONFIRM && held) {
-      runLibraryMenu(dev, settings);
+      CatalogResult cr = runLibraryMenu(dev, settings, _entries);
+      refreshAfterCatalog(cr);
       draw(dev, selected, pageOffset);
       continue;
     }
@@ -572,13 +666,42 @@ int StoryLibrary::run(const dsn_device_info& dev, AppSettings& settings, int ini
       const int bodyH = dsn_line_height(DSN_FONT_BODY);
       const int barH = bodyH + 16;
       if (ty < 8 + barH + 8 && tx >= static_cast<int>(dev.width) - neu::kGutter - 52) {
-        runLibraryMenu(dev, settings);
+        CatalogResult cr = runLibraryMenu(dev, settings, _entries);
+        refreshAfterCatalog(cr);
         draw(dev, selected, pageOffset);
         continue;
       }
     }
 
-    if (_entries.empty()) continue;
+    if (_entries.empty()) {
+      bool openCatalog = (type == DSN_EV_CONFIRM && !held);
+      if (type == DSN_EV_TAP) {
+        const int tx = static_cast<int>(DSN_EV_X(ev));
+        const int ty = static_cast<int>(DSN_EV_Y(ev));
+        const int bodyH = dsn_line_height(DSN_FONT_BODY);
+        const int smallH = dsn_line_height(DSN_FONT_SMALL);
+        const int barH = bodyH + 16;
+        const int contentTop = 8 + barH + 16;
+        const int bottomLimit = static_cast<int>(dev.height) - static_cast<int>(dev.hint_height) - 24;
+        const int textW = static_cast<int>(dev.width) - neu::kGutter * 2 - 24;
+        const auto helpLines = wrapTitleLines(
+            "Browse the Story Catalog over Wi-Fi, or upload .eenk files in CrossPoint's File Manager.",
+            textW, DSN_FONT_SMALL, 0, 4);
+        const int helpH = static_cast<int>(helpLines.size()) * (smallH + 4);
+        const int ctaH = std::max(54, bodyH + 22);
+        const int totalBlockH = bodyH + 10 + helpH + 24 + ctaH + kShadowOff;
+        const int textEndY = contentTop + std::max(24, (bottomLimit - contentTop - totalBlockH) / 2) +
+                             bodyH + 10 + helpH;
+        const EmptyCtaBox cta = computeEmptyCta(dev, textEndY);
+        if (cta.contains(tx, ty)) openCatalog = true;
+      }
+      if (openCatalog) {
+        CatalogResult cr = runStoryCatalog(dev, _entries);
+        refreshAfterCatalog(cr);
+        draw(dev, selected, pageOffset);
+      }
+      continue;
+    }
 
     bool dirty = false;
     const int count = static_cast<int>(_entries.size());

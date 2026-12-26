@@ -62,18 +62,21 @@ void runHelpModal(const dsn_device_info& dev, neu::ModalBounds& bounds) {
   const auto p1 = wrapSmallParagraph(
       "eenk plays Ink interactive fiction stories on your e-reader.", textW);
   const auto p2 = wrapSmallParagraph(
-      "Get free stories or write your own with eenky, then copy them into /stories/ on your SD card.",
+      "Install stories from the built-in Story Catalog over Wi-Fi, or upload .eenk packages in CrossPoint's File Manager.",
       textW);
+  const auto p3 = wrapSmallParagraph(
+      "Browse more stories or write your own with eenky:", textW);
 
   // 4x exact integer scaling of 29x29 Version 3-M QR -> 116x116 sharp modules
   // with clean white quiet zone around it.
   constexpr int kQrScale = 4;
   constexpr int kQrDrawSize = kEenkQrSize * kQrScale;  // 116 px
-  constexpr int kQrQuiet = 12;
+  constexpr int kQrQuiet = 10;
 
   const int para1H = static_cast<int>(p1.size()) * lineStep;
   const int para2H = static_cast<int>(p2.size()) * lineStep;
-  const int contentH = 8 + para1H + 10 + para2H + 12 + kQrQuiet + kQrDrawSize + kQrQuiet + smallH + 8;
+  const int para3H = static_cast<int>(p3.size()) * lineStep;
+  const int contentH = 8 + para1H + 8 + para2H + 8 + para3H + 8 + kQrQuiet + kQrDrawSize + kQrQuiet + smallH + 8;
 
   const neu::ModalRect modal =
       neu::drawCenteredModalFrame(dev, baseW, contentH, bounds, "About & Help");
@@ -86,13 +89,18 @@ void runHelpModal(const dsn_device_info& dev, neu::ModalBounds& bounds) {
     drawSmallCentered(padX, y, padW, smallH, l, DSN_TEXT_BOLD);
     y += lineStep;
   }
-  y += 10;
+  y += 8;
   for (const auto& l : p2) {
     drawSmallCentered(padX, y, padW, smallH, l, 0);
     y += lineStep;
   }
+  y += 8;
+  for (const auto& l : p3) {
+    drawSmallCentered(padX, y, padW, smallH, l, 0);
+    y += lineStep;
+  }
 
-  y += 12 + kQrQuiet;
+  y += 8 + kQrQuiet;
   const int qrX = modal.innerX + (modal.innerW - kQrDrawSize) / 2;
   dsn_bitmap(qrX, y, kQrDrawSize, kQrDrawSize,
              kEenkQrBitmap, static_cast<int>(sizeof(kEenkQrBitmap)),

@@ -1,0 +1,1083 @@
+#include "StoryCatalog.h"
+
+#include "CatalogJson.h"
+#include "DessenFs.h"
+#include "EenkUnpacker.h"
+#include "NeuUi.h"
+#include "PerfLog.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include <eenk/EenkMeta.h>
+#include <eenk/EenkPackage.h>
+
+extern "C" {
+#include "dessen.h"
+}
+
+namespace eenk_dsn {
+
+namespace {
+
+constexpr int kCardGap = 12;
+constexpr int kShadowOff = 6;
+constexpr size_t kCatalogBufCap = 65536;
+constexpr size_t kMaxEenkArchiveBytes = 2560u * 1024;
+
+void drawTextClamped(int x, int y, int w, int h, const std::string& s,
+                     int font, int align, int flags) {
+  if (w <= 0 || h <= 0 || s.empty()) return;
+  const int len = std::min(199, static_cast<int>(s.size()));
+  dsn_text_box(x, y, w, h, s.c_str(), len, font, align, 1, flags);
+}
+
+int measureTextW(const std::string& s, int font, int flags = 0) {
+  if (s.empty()) return 0;
+  const int len = std::min(199, static_cast<int>(s.size()));
+  return static_cast<int>(dsn_measure_text(s.c_str(), len, font, flags) >> 16);
+}
+
+std::vector<std::string> wrapLines(const std::string& text, int maxW, int font,
+                                   int flags, int maxLines = 0) {
+  std::vector<std::string> out;
+  if (text.empty() || maxW <= 0) return out;
+  if (maxLines == 1 || measureTextW(text, font, flags) <= maxW) {
+    out.push_back(text);
+    return out;
+  }
+
+  std::vector<std::string> words;
+  size_t i = 0;
+  while (i < text.size()) {
+    while (i < text.size() && (text[i] == ' ' || text[i] == '\t')) ++i;
+    size_t j = i;
+    while (j < text.size() && text[j] != ' ' && text[j] != '\t') ++j;
+    if (j > i) words.push_back(text.substr(i, j - i));
+    i = j;
+  }
+  if (words.empty()) return out;
+
+  std::string cur;
+  for (size_t wi = 0; wi < words.size(); ++wi) {
+    if (maxLines > 0 && static_cast<int>(out.size()) + 1 == maxLines) {
+      std::string rest = cur;
+      for (size_t k = wi; k < words.size(); ++k) {
+        if (!rest.empty()) rest.push_back(' ');
+        rest += words[k];
+      }
+      if (!rest.empty()) out.push_back(std::move(rest));
+      cur.clear();
+      break;
+    }
+    std::string cand = cur.empty() ? words[wi] : (cur + " " + words[wi]);
+    if (!cur.empty() && measureTextW(cand, font, flags) > maxW) {
+      out.push_back(std::move(cur));
+      cur = words[wi];
+    } else {
+      cur = std::move(cand);
+    }
+  }
+  if (!cur.empty() && (maxLines <= 0 || static_cast<int>(out.size()) < maxLines)) {
+    out.push_back(std::move(cur));
+  }
+  return out;
+}
+
+std::string urlBasename(const std::string& url) {
+  size_t q = url.find('?');
+  std::string clean = (q == std::string::npos) ? url : url.substr(0, q);
+  size_t slash = clean.find_last_of('/');
+  return (slash == std::string::npos) ? clean : clean.substr(slash + 1);
+}
+
+bool endsWithAsciiCI(const std::string& s, const char* suf) {
+  const size_t n = std::strlen(suf);
+  if (s.size() < n) return false;
+  const size_t off = s.size() - n;
+  for (size_t i = 0; i < n; ++i) {
+    char a = s[off + i];
+    char b = suf[i];
+    if (a >= 'A' && a <= 'Z') a = static_cast<char>(a + ('a' - 'A'));
+    if (b >= 'A' && b <= 'Z') b = static_cast<char>(b + ('a' - 'A'));
+    if (a != b) return false;
+  }
+  return true;
+}
+
+std::string storyFolderOrStemKey(const std::string& binPath) {
+  size_t lastSlash = binPath.find_last_of('/');
+  std::string base = (lastSlash == std::string::npos) ? binPath : binPath.substr(lastSlash + 1);
+  if (endsWithAsciiCI(base, ".bin")) base.resize(base.size() - 4);
+
+  if (lastSlash != std::string::npos && lastSlash > 0) {
+    size_t prevSlash = binPath.find_last_of('/', lastSlash - 1);
+    std::string parent = (prevSlash == std::string::npos)
+                             ? binPath.substr(0, lastSlash)
+                             : binPath.substr(prevSlash + 1, lastSlash - prevSlash - 1);
+    std::string app = appDir();
+    size_t appSlash = app.find_last_of('/');
+    std::string appLeaf = (appSlash == std::string::npos) ? app : app.substr(appSlash + 1);
+    if (!parent.empty() && parent != "stories" && parent != "eenk" && parent != appLeaf) {
+      return eenk::folderNameFromTitle(parent.c_str(), nullptr);
+    }
+  }
+  return eenk::folderNameFromTitle(base.c_str(), nullptr);
+}
+
+void markInstalledEntries(std::vector<CatalogEntry>& catalog,
+                          const std::vector<StoryEntry>& installed) {
+  std::vector<std::string> instKeys;
+  instKeys.reserve(installed.size() * 2);
+  for (const auto& s : installed) {
+    instKeys.push_back(storyFolderOrStemKey(s.binPath));
+    if (!s.title.empty()) {
+      instKeys.push_back(eenk::folderNameFromTitle(s.title.c_str(), nullptr));
+    }
+  }
+  for (auto& c : catalog) {
+    c.installed = false;
+    for (const auto& alias : c.aliasFolders) {
+      for (const auto& k : instKeys) {
+        if (alias == k) {
+          c.installed = true;
+          break;
+        }
+      }
+      if (c.installed) break;
+    }
+  }
+}
+
+void drawCatalogTopBar(const dsn_device_info& dev, const std::string& title,
+                       const std::string& rightText) {
+  const int w = dev.width;
+  const int bodyH = dsn_line_height(DSN_FONT_BODY);
+  const int barH = bodyH + 16;
+
+  dsn_set_clip(0, 0, -1, -1);
+  dsn_clear();
+  neu::drawBackArrow(neu::kGutter, 8, barH);
+
+  int rightReserved = 0;
+  if (!rightText.empty()) {
+    const int countW = 104;
+    drawTextClamped(w - neu::kGutter - countW, 8, countW, barH, rightText,
+                    DSN_FONT_SMALL, DSN_ALIGN_RIGHT, 0);
+    rightReserved = countW + 8;
+  }
+  const int titleMaxW = std::max(60, (w - neu::kGutter - rightReserved) - (neu::kGutter + 32));
+  drawTextClamped(neu::kGutter + 32, 8, titleMaxW, barH, title,
+                  DSN_FONT_BODY, DSN_ALIGN_LEFT, DSN_TEXT_BOLD);
+  dsn_line(neu::kGutter, 8 + barH, w - neu::kGutter, 8 + barH, 1, DSN_BLACK);
+}
+
+// Blocking status screen with clean neubrutalist progress box (drawn before
+// Wi-Fi connect, catalog fetch, or file download per dessen guidelines).
+void drawStatusBoxScreen(const dsn_device_info& dev, const std::string& topTitle,
+                         const std::string& boxHeader, const std::string& line1,
+                         const std::string& line2 = {}, const char* hints = "Back\n\n\n") {
+  drawCatalogTopBar(dev, topTitle, "");
+
+  const int w = dev.width;
+  const int availH = dev.height - static_cast<int>(dev.hint_height);
+  const int bodyH = dsn_line_height(DSN_FONT_BODY);
+  const int smallH = dsn_line_height(DSN_FONT_SMALL);
+  const int hdrH = bodyH + 22;
+  const int dlgW = std::min(w - neu::kGutter * 2 - neu::kModalShadow, 380);
+  const int innerPad = 18;
+  const int textW = dlgW - neu::kModalBorder * 2 - innerPad * 2;
+
+  auto l1 = wrapLines(line1, textW, DSN_FONT_BODY, DSN_TEXT_BOLD, 2);
+  auto l2 = wrapLines(line2, textW, DSN_FONT_SMALL, 0, 3);
+  int bodyContentH = 20 + static_cast<int>(l1.size()) * (bodyH + 4);
+  if (!l2.empty()) bodyContentH += 10 + static_cast<int>(l2.size()) * (smallH + 3);
+  bodyContentH += 20;
+
+  const int dlgH = hdrH + bodyContentH + neu::kModalBorder;
+  const int x = (w - dlgW - neu::kModalShadow) / 2;
+  const int y = 8 + (bodyH + 16) + std::max(24, (availH - (8 + bodyH + 16) - dlgH) / 2);
+
+  neu::drawBox(x, y, dlgW, dlgH, neu::kModalBorder, neu::kModalShadow);
+  dsn_fill(x, y, dlgW, hdrH, DSN_BLACK);
+  const std::string upper = neu::asciiUpper(boxHeader.c_str());
+  drawTextClamped(x + 12, y, dlgW - 24, hdrH, upper,
+                  DSN_FONT_BODY, DSN_ALIGN_CENTER, DSN_TEXT_BOLD | DSN_TEXT_INVERTED);
+
+  int ty = y + hdrH + 20;
+  for (const auto& s : l1) {
+    drawTextClamped(x + neu::kModalBorder + innerPad, ty, textW, bodyH, s,
+                    DSN_FONT_BODY, DSN_ALIGN_CENTER, DSN_TEXT_BOLD);
+    ty += bodyH + 4;
+  }
+  if (!l2.empty()) {
+    ty += 10;
+    for (const auto& s : l2) {
+      drawTextClamped(x + neu::kModalBorder + innerPad, ty, textW, smallH, s,
+                      DSN_FONT_SMALL, DSN_ALIGN_CENTER, 0);
+      ty += smallH + 3;
+    }
+  }
+
+  if (hints) {
+    dsn_button_hints(hints, static_cast<int>(std::strlen(hints)));
+  }
+  dsn_refresh();
+}
+
+// Show an error or info screen with Back (and optional Retry) buttons.
+// Returns true if user selected Retry, false for Back/Close.
+bool runNoticeScreen(const dsn_device_info& dev, const std::string& topTitle,
+                     const std::string& header, const std::string& heading,
+                     const std::string& detail, bool offerRetry) {
+  const int w = dev.width;
+  const int availH = dev.height - static_cast<int>(dev.hint_height);
+  const int bodyH = dsn_line_height(DSN_FONT_BODY);
+  const int smallH = dsn_line_height(DSN_FONT_SMALL);
+  const int hdrH = bodyH + 22;
+  const int btnH = std::max(46, bodyH + 18);
+  const int dlgW = std::min(w - neu::kGutter * 2 - neu::kModalShadow, 390);
+  const int innerPad = 18;
+  const int textW = dlgW - neu::kModalBorder * 2 - innerPad * 2;
+
+  auto hLines = wrapLines(heading, textW, DSN_FONT_BODY, DSN_TEXT_BOLD, 2);
+  auto dLines = wrapLines(detail, textW, DSN_FONT_SMALL, 0, 5);
+  int contentH = 18 + static_cast<int>(hLines.size()) * (bodyH + 4);
+  if (!dLines.empty()) contentH += 10 + static_cast<int>(dLines.size()) * (smallH + 3);
+  contentH += 18 + btnH + 16;
+
+  const int dlgH = hdrH + contentH + neu::kModalBorder;
+  const int x = (w - dlgW - neu::kModalShadow) / 2;
+  const int topStart = 8 + (bodyH + 16);
+  const int y = topStart + std::max(16, (availH - topStart - dlgH) / 2);
+
+  int sel = 0;  // 0 = primary (Retry or OK), 1 = Back (when offerRetry)
+  const int btnY = y + dlgH - neu::kModalBorder - 16 - btnH;
+  const int btnX0 = x + neu::kModalBorder + innerPad;
+  const int btnGap = 12;
+  const int btnW = offerRetry ? (textW - btnGap) / 2 : textW;
+
+  auto draw = [&]() {
+    drawCatalogTopBar(dev, topTitle, "");
+    neu::drawBox(x, y, dlgW, dlgH, neu::kModalBorder, neu::kModalShadow);
+    dsn_fill(x, y, dlgW, hdrH, DSN_BLACK);
+    const std::string upper = neu::asciiUpper(header.c_str());
+    drawTextClamped(x + 12, y, dlgW - 24, hdrH, upper,
+                    DSN_FONT_BODY, DSN_ALIGN_CENTER, DSN_TEXT_BOLD | DSN_TEXT_INVERTED);
+
+    int ty = y + hdrH + 18;
+    for (const auto& s : hLines) {
+      drawTextClamped(btnX0, ty, textW, bodyH, s, DSN_FONT_BODY, DSN_ALIGN_CENTER, DSN_TEXT_BOLD);
+      ty += bodyH + 4;
+    }
+    if (!dLines.empty()) {
+      ty += 10;
+      for (const auto& s : dLines) {
+        drawTextClamped(btnX0, ty, textW, smallH, s, DSN_FONT_SMALL, DSN_ALIGN_CENTER, 0);
+        ty += smallH + 3;
+      }
+    }
+
+    auto drawBtn = [&](int bx, int bw, const char* label, bool selected) {
+      if (selected) {
+        dsn_fill(bx, btnY, bw, btnH, DSN_BLACK);
+        drawTextClamped(bx + 6, btnY, bw - 12, btnH, label,
+                        DSN_FONT_BODY, DSN_ALIGN_CENTER, DSN_TEXT_BOLD | DSN_TEXT_INVERTED);
+      } else {
+        neu::drawBox(bx, btnY, bw, btnH, 3, 0);
+        drawTextClamped(bx + 6, btnY, bw - 12, btnH, label,
+                        DSN_FONT_BODY, DSN_ALIGN_CENTER, DSN_TEXT_BOLD);
+      }
+    };
+
+    if (offerRetry) {
+      drawBtn(btnX0, btnW, "Retry", sel == 0);
+      drawBtn(btnX0 + btnW + btnGap, btnW, "Back", sel == 1);
+      static const char kHints[] = "Back\nSelect\nLeft\nRight";
+      dsn_button_hints(kHints, static_cast<int>(sizeof(kHints) - 1));
+    } else {
+      drawBtn(btnX0, btnW, "OK", true);
+      static const char kHints[] = "Back\nOK\n\n";
+      dsn_button_hints(kHints, static_cast<int>(sizeof(kHints) - 1));
+    }
+    dsn_refresh();
+  };
+
+  draw();
+  for (;;) {
+    const unsigned ev = dsn_wait_event();
+    const unsigned type = DSN_EV_TYPE(ev);
+    if (type == DSN_EV_BACK) return false;
+    if (offerRetry && (type == DSN_EV_PREV || type == DSN_EV_NEXT)) {
+      sel = 1 - sel;
+      draw();
+    } else if (type == DSN_EV_CONFIRM) {
+      return offerRetry ? (sel == 0) : false;
+    } else if (type == DSN_EV_TAP) {
+      const int tx = static_cast<int>(DSN_EV_X(ev));
+      const int ty = static_cast<int>(DSN_EV_Y(ev));
+      if (ty >= btnY && ty < btnY + btnH) {
+        if (offerRetry) {
+          if (tx >= btnX0 && tx < btnX0 + btnW) return true;
+          if (tx >= btnX0 + btnW + btnGap && tx < btnX0 + btnW * 2 + btnGap) return false;
+        } else if (tx >= btnX0 && tx < btnX0 + btnW) {
+          return false;
+        }
+      }
+    }
+  }
+}
+
+enum class InstallTier {
+  StorySubdir,  // /stories/<folder>/story.bin
+  FlatStories,  // /stories/<folder>.bin
+  FlatAppDir,   // <appDir>/<folder>.bin
+};
+
+struct TargetLayout {
+  InstallTier tier = InstallTier::StorySubdir;
+  std::string folder;
+
+  std::string pathFor(eenk::PackageEntryKind kind, const std::string& destFileName) const {
+    if (tier == InstallTier::StorySubdir) {
+      return "/stories/" + folder + "/" + destFileName;
+    }
+    const std::string dir = (tier == InstallTier::FlatStories) ? "/stories" : appDir();
+    if (kind == eenk::PackageEntryKind::StoryBin) return dir + "/" + folder + ".bin";
+    if (kind == eenk::PackageEntryKind::MediaSidecar) return dir + "/" + folder + ".media";
+    return dir + "/" + destFileName;
+  }
+};
+
+enum class InstallOutcome {
+  Success,
+  Cancelled,
+  Error,
+};
+
+bool writeFileBytes(const std::string& path, const uint8_t* data, size_t size) {
+  if (path.empty()) return false;
+  return dsn_fs_write(path.c_str(), static_cast<int>(path.size()),
+                      data, static_cast<int>(size)) >= 0;
+}
+
+int fetchUrlToPath(const std::string& url, const std::string& destPath) {
+  char req[1024];
+  int n = dsn_request_get(req, static_cast<int>(sizeof(req)), url.c_str());
+  if (n < 0) return n;
+  return dsn_request_save(req, n, destPath.c_str());
+}
+
+void cleanupStaleLowerTier(InstallTier tier, const std::string& folder) {
+  auto del = [](const std::string& p) {
+    dsn_fs_delete(p.c_str(), static_cast<int>(p.size()));
+  };
+  if (tier == InstallTier::StorySubdir) {
+    del("/stories/" + folder + ".bin");
+    del("/stories/" + folder + ".media");
+  }
+  if (tier == InstallTier::StorySubdir || tier == InstallTier::FlatStories) {
+    const std::string ad = appDir();
+    del(ad + "/" + folder + ".bin");
+    del(ad + "/" + folder + ".media");
+  }
+}
+
+void cleanupOldSubdirBins(const std::string& folder, const std::string& keepBinName,
+                          const std::string& keepMediaName) {
+  const std::string dir = "/stories/" + folder;
+  std::vector<std::string> entries;
+  if (!listDir(dir.c_str(), entries)) return;
+  for (const auto& name : entries) {
+    if (name.empty() || name.back() == '/') continue;
+    if (endsWithAsciiCI(name, ".bin") && name != keepBinName) {
+      const std::string p = dir + "/" + name;
+      dsn_fs_delete(p.c_str(), static_cast<int>(p.size()));
+    } else if (!keepMediaName.empty() && endsWithAsciiCI(name, ".media") && name != keepMediaName) {
+      const std::string p = dir + "/" + name;
+      dsn_fs_delete(p.c_str(), static_cast<int>(p.size()));
+    }
+  }
+}
+
+bool validateBinFile(const std::string& binPath) {
+  uint8_t hdr[eenk::StoryMetadata::SIZE];
+  const int got = dsn_fs_read_at(binPath.c_str(), static_cast<int>(binPath.size()),
+                                 0, hdr, static_cast<int>(sizeof(hdr)));
+  eenk::StoryMetadata meta{};
+  return got >= static_cast<int>(eenk::StoryMetadata::SIZE) &&
+         eenk::StoryMetadata::parse(hdr, static_cast<size_t>(got), &meta);
+}
+
+std::string errorCodeDescription(int rc) {
+  switch (rc) {
+    case DSN_ERR_DENIED: return "Access denied by server (HTTP 401/403).";
+    case DSN_ERR_TOO_BIG: return "File is too large for this device.";
+    case DSN_ERR_UNAVAILABLE: return "Network or storage unavailable.";
+    case DSN_ERR_INVALID: return "Invalid download URL or destination.";
+    default: return "Download failed (check Wi-Fi connection).";
+  }
+}
+
+InstallOutcome installLooseFilesStory(const dsn_device_info& dev, const CatalogEntry& entry,
+                                      std::string& outBinPath, std::string& outError) {
+  struct PlannedUrl {
+    std::string url;
+    std::string sourceName;
+    eenk::PlannedEntry plan;
+  };
+
+  std::vector<PlannedUrl> jobs;
+  for (const auto& url : entry.fileUrls) {
+    const std::string base = urlBasename(url);
+    const eenk::PlannedEntry plan =
+        eenk::planPackageEntry(base.c_str(), eenk::TargetHost::Eenk);
+    if (!plan.shouldExtract) continue;
+    jobs.push_back({url, base, plan});
+  }
+
+  // Always download .bin first so we can establish the storage tier and verify header.
+  auto rankOf = [](eenk::PackageEntryKind k) {
+    if (k == eenk::PackageEntryKind::StoryBin) return 0;
+    if (k == eenk::PackageEntryKind::MediaSidecar) return 1;
+    if (k == eenk::PackageEntryKind::EpdFont) return 2;
+    return 9;
+  };
+  std::sort(jobs.begin(), jobs.end(),
+            [&](const PlannedUrl& a, const PlannedUrl& b) {
+              return rankOf(a.plan.kind) < rankOf(b.plan.kind);
+            });
+
+  if (jobs.empty() || jobs[0].plan.kind != eenk::PackageEntryKind::StoryBin) {
+    outError = "Catalog entry is missing a .bin story file.";
+    return InstallOutcome::Error;
+  }
+
+  TargetLayout layout;
+  layout.folder = entry.expectedFolder.empty()
+                      ? eenk::folderNameFromTitle(entry.title.c_str(), entry.slug.c_str())
+                      : entry.expectedFolder;
+
+  // Check if /stories/<folder>/ already exists or if /stories exists.
+  std::vector<std::string> probeEntries;
+  const bool subdirExists = listDir(("/stories/" + layout.folder).c_str(), probeEntries);
+  const bool storiesExists = subdirExists || listDir("/stories", probeEntries);
+
+  std::vector<std::string> writtenPaths;
+  auto rollbackNewFiles = [&]() {
+    if (entry.installed) return;
+    for (const auto& p : writtenPaths) {
+      dsn_fs_delete(p.c_str(), static_cast<int>(p.size()));
+    }
+  };
+
+  const int total = static_cast<int>(jobs.size());
+  bool hasMedia = false;
+
+  for (int idx = 0; idx < total; ++idx) {
+    const auto& job = jobs[static_cast<size_t>(idx)];
+    char sub[96];
+    std::snprintf(sub, sizeof(sub), "Downloading %s (%d / %d)...",
+                  job.sourceName.c_str(), idx + 1, total);
+    drawStatusBoxScreen(dev, "Story Catalog", "Installing", entry.title, sub, "Cancel\n\n\n");
+
+    int rc = DSN_ERR_IO;
+    std::string dest;
+
+    if (idx == 0) {
+      // Tier 1: /stories/<folder>/story.bin (works if folder exists OR host auto-creates dirs)
+      layout.tier = InstallTier::StorySubdir;
+      dest = layout.pathFor(job.plan.kind, job.plan.destFileName);
+      rc = fetchUrlToPath(job.url, dest);
+
+      // Tier 2/3 fallback when host does not auto-create parent directories
+      if (rc == DSN_ERR_IO && !subdirExists) {
+        layout.tier = storiesExists ? InstallTier::FlatStories : InstallTier::FlatAppDir;
+        dest = layout.pathFor(job.plan.kind, job.plan.destFileName);
+        rc = fetchUrlToPath(job.url, dest);
+        if (rc == DSN_ERR_IO && layout.tier == InstallTier::FlatStories) {
+          layout.tier = InstallTier::FlatAppDir;
+          dest = layout.pathFor(job.plan.kind, job.plan.destFileName);
+          rc = fetchUrlToPath(job.url, dest);
+        }
+      }
+    } else {
+      dest = layout.pathFor(job.plan.kind, job.plan.destFileName);
+      rc = fetchUrlToPath(job.url, dest);
+    }
+
+    if (rc == DSN_ERR_CANCELLED) {
+      rollbackNewFiles();
+      return InstallOutcome::Cancelled;
+    }
+    if (rc < 0) {
+      rollbackNewFiles();
+      outError = errorCodeDescription(rc);
+      return InstallOutcome::Error;
+    }
+
+    writtenPaths.push_back(dest);
+    if (job.plan.kind == eenk::PackageEntryKind::StoryBin) {
+      if (!validateBinFile(dest)) {
+        rollbackNewFiles();
+        outError = "Downloaded story binary is invalid.";
+        return InstallOutcome::Error;
+      }
+      outBinPath = dest;
+    } else if (job.plan.kind == eenk::PackageEntryKind::MediaSidecar) {
+      hasMedia = true;
+    }
+  }
+
+  if (layout.tier == InstallTier::StorySubdir) {
+    cleanupOldSubdirBins(layout.folder, "story.bin", hasMedia ? "story.media" : "");
+  }
+  cleanupStaleLowerTier(layout.tier, layout.folder);
+
+  PerfLog::logf("CATALOG_INSTALL slug=%s mode=%d files=%d dest=%s",
+                entry.slug.c_str(), static_cast<int>(layout.tier), total, outBinPath.c_str());
+  PerfLog::flush();
+  return InstallOutcome::Success;
+}
+
+InstallOutcome installEenkPackageStory(const dsn_device_info& dev, const CatalogEntry& entry,
+                                       std::string& outBinPath, std::string& outError) {
+  const std::string tmpPath = appDir() + "/catalog_tmp.eenk";
+  dsn_fs_delete(tmpPath.c_str(), static_cast<int>(tmpPath.size()));
+
+  drawStatusBoxScreen(dev, "Story Catalog", "Installing", entry.title,
+                      "Downloading .eenk package...", "Cancel\n\n\n");
+
+  const int rc = fetchUrlToPath(entry.packageUrl, tmpPath);
+  if (rc == DSN_ERR_CANCELLED) {
+    dsn_fs_delete(tmpPath.c_str(), static_cast<int>(tmpPath.size()));
+    return InstallOutcome::Cancelled;
+  }
+  if (rc < 0) {
+    dsn_fs_delete(tmpPath.c_str(), static_cast<int>(tmpPath.size()));
+    outError = errorCodeDescription(rc);
+    return InstallOutcome::Error;
+  }
+
+  drawStatusBoxScreen(dev, "Story Catalog", "Installing", entry.title,
+                      "Unpacking .eenk archive...", "\n\n\n");
+
+  std::vector<uint8_t> zipBytes;
+  const bool readOk = readWholeFile(tmpPath.c_str(), zipBytes, kMaxEenkArchiveBytes);
+  dsn_fs_delete(tmpPath.c_str(), static_cast<int>(tmpPath.size()));
+  if (!readOk || zipBytes.empty()) {
+    outError = "Could not read downloaded .eenk archive.";
+    return InstallOutcome::Error;
+  }
+
+  UnpackedStory unpacked;
+  std::string unpackErr;
+  const bool unpackOk = unpackEenkArchive(zipBytes.data(), zipBytes.size(),
+                                          entry.slug.c_str(), unpacked, unpackErr);
+  std::vector<uint8_t>().swap(zipBytes);  // Release archive RAM before writing files
+  if (!unpackOk) {
+    outError = unpackErr.empty() ? "Failed to unpack .eenk archive." : unpackErr;
+    return InstallOutcome::Error;
+  }
+
+  TargetLayout layout;
+  layout.folder = unpacked.folderName;
+
+  std::vector<std::string> probeEntries;
+  const bool subdirExists = listDir(("/stories/" + layout.folder).c_str(), probeEntries);
+  const bool storiesExists = subdirExists || listDir("/stories", probeEntries);
+
+  std::vector<std::string> writtenPaths;
+  auto rollbackNewFiles = [&]() {
+    if (entry.installed) return;
+    for (const auto& p : writtenPaths) {
+      dsn_fs_delete(p.c_str(), static_cast<int>(p.size()));
+    }
+  };
+
+  const int total = static_cast<int>(unpacked.files.size());
+  bool hasMedia = false;
+
+  for (int idx = 0; idx < total; ++idx) {
+    const auto& f = unpacked.files[static_cast<size_t>(idx)];
+    char sub[96];
+    std::snprintf(sub, sizeof(sub), "Saving %s (%d / %d)...",
+                  f.destFileName.c_str(), idx + 1, total);
+    drawStatusBoxScreen(dev, "Story Catalog", "Installing", unpacked.title, sub, "\n\n\n");
+
+    bool ok = false;
+    std::string dest;
+    if (idx == 0) {
+      layout.tier = InstallTier::StorySubdir;
+      dest = layout.pathFor(f.kind, f.destFileName);
+      ok = writeFileBytes(dest, f.data.data(), f.data.size());
+      if (!ok && !subdirExists) {
+        layout.tier = storiesExists ? InstallTier::FlatStories : InstallTier::FlatAppDir;
+        dest = layout.pathFor(f.kind, f.destFileName);
+        ok = writeFileBytes(dest, f.data.data(), f.data.size());
+        if (!ok && layout.tier == InstallTier::FlatStories) {
+          layout.tier = InstallTier::FlatAppDir;
+          dest = layout.pathFor(f.kind, f.destFileName);
+          ok = writeFileBytes(dest, f.data.data(), f.data.size());
+        }
+      }
+    } else {
+      dest = layout.pathFor(f.kind, f.destFileName);
+      ok = writeFileBytes(dest, f.data.data(), f.data.size());
+    }
+
+    if (!ok) {
+      rollbackNewFiles();
+      outError = "Could not write " + f.destFileName + " to SD card.";
+      return InstallOutcome::Error;
+    }
+    writtenPaths.push_back(dest);
+    if (f.kind == eenk::PackageEntryKind::StoryBin) {
+      outBinPath = dest;
+    } else if (f.kind == eenk::PackageEntryKind::MediaSidecar) {
+      hasMedia = true;
+    }
+  }
+
+  if (layout.tier == InstallTier::StorySubdir) {
+    cleanupOldSubdirBins(layout.folder, "story.bin", hasMedia ? "story.media" : "");
+  }
+  cleanupStaleLowerTier(layout.tier, layout.folder);
+
+  PerfLog::logf("CATALOG_INSTALL_EENK slug=%s mode=%d files=%d dest=%s",
+                entry.slug.c_str(), static_cast<int>(layout.tier), total, outBinPath.c_str());
+  PerfLog::flush();
+  return InstallOutcome::Success;
+}
+
+// Story Detail view: full scrollable description + Install / Reinstall CTA.
+void runStoryDetail(const dsn_device_info& dev, CatalogEntry& entry, CatalogResult& result) {
+  const int w = dev.width;
+  const int h = dev.height;
+  const int bodyH = dsn_line_height(DSN_FONT_BODY);
+  const int smallH = dsn_line_height(DSN_FONT_SMALL);
+  const int barH = bodyH + 16;
+  const int contentW = w - neu::kGutter * 2;
+  const int contentTop = 8 + barH + 14;
+  const int bottomLimit = h - static_cast<int>(dev.hint_height) - 16;
+
+  const auto titleLines = wrapLines(entry.title, contentW, DSN_FONT_BODY, DSN_TEXT_BOLD, 2);
+
+  // Build full wrapped description lines with clean paragraph breaks (empty line between paragraphs).
+  std::vector<std::string> descLines;
+  for (size_t pi = 0; pi < entry.paragraphs.size(); ++pi) {
+    if (pi > 0) descLines.emplace_back();
+    auto wrapped = wrapLines(entry.paragraphs[pi], contentW, DSN_FONT_SMALL, 0, 0);
+    for (auto& l : wrapped) descLines.push_back(std::move(l));
+  }
+  if (descLines.empty()) {
+    descLines.push_back("No description available.");
+  }
+
+  const bool downloadable = (entry.installType == CatalogInstallType::Files ||
+                             entry.installType == CatalogInstallType::EenkPackage);
+  const int ctaH = downloadable ? std::max(54, bodyH + 22) : (smallH * 3 + 22);
+  const int ctaW = contentW - kShadowOff;
+  const int ctaY = bottomLimit - ctaH - (downloadable ? kShadowOff : 0);
+
+  const int lineStep = smallH + 5;
+  int scrollTop = 0;
+
+  auto computeDescMetrics = [&](int& outDescTop, int& outVisibleLines) {
+    int y = contentTop;
+    y += static_cast<int>(titleLines.size()) * (bodyH + 2);
+    if (!entry.author.empty()) y += 4 + smallH;
+    y += 8 + smallH;  // status line
+    y += 12;          // separator gap
+    outDescTop = y + 12;
+    const int availDescH = std::max(lineStep, (ctaY - 16) - outDescTop);
+    outVisibleLines = std::max(1, availDescH / lineStep);
+  };
+
+  auto draw = [&]() {
+    drawCatalogTopBar(dev, "Story Details", "");
+
+    int y = contentTop;
+    for (const auto& tl : titleLines) {
+      drawTextClamped(neu::kGutter, y, contentW, bodyH, tl,
+                      DSN_FONT_BODY, DSN_ALIGN_LEFT, DSN_TEXT_BOLD);
+      y += bodyH + 2;
+    }
+
+    if (!entry.author.empty()) {
+      y += 4;
+      drawTextClamped(neu::kGutter, y, contentW, smallH, "by " + entry.author,
+                      DSN_FONT_SMALL, DSN_ALIGN_LEFT, 0);
+      y += smallH;
+    }
+
+    y += 8;
+    std::string statusLine;
+    if (entry.installed) {
+      statusLine = "Installed on SD card";
+    } else if (entry.installType == CatalogInstallType::Files) {
+      char buf[48];
+      std::snprintf(buf, sizeof(buf), "Free download (%u files)",
+                    static_cast<unsigned>(entry.fileUrls.size()));
+      statusLine = buf;
+    } else if (entry.installType == CatalogInstallType::EenkPackage) {
+      statusLine = "Free download (.eenk package)";
+    } else {
+      statusLine = "Convert on computer with eenky";
+    }
+    drawTextClamped(neu::kGutter, y, contentW, smallH, statusLine,
+                    DSN_FONT_SMALL, DSN_ALIGN_LEFT, DSN_TEXT_BOLD);
+    y += smallH + 10;
+
+    dsn_line(neu::kGutter, y, w - neu::kGutter, y, 2, DSN_BLACK);
+
+    int descTop = 0;
+    int visLines = 1;
+    computeDescMetrics(descTop, visLines);
+    const int maxScroll = std::max(0, static_cast<int>(descLines.size()) - visLines);
+    if (scrollTop > maxScroll) scrollTop = maxScroll;
+
+    if (scrollTop > 0) {
+      neu::drawUpTriangle(w / 2, y + 4);
+    }
+
+    const int endLine = std::min(static_cast<int>(descLines.size()), scrollTop + visLines);
+    int dy = descTop;
+    for (int li = scrollTop; li < endLine; ++li) {
+      if (!descLines[static_cast<size_t>(li)].empty()) {
+        drawTextClamped(neu::kGutter, dy, contentW, smallH, descLines[static_cast<size_t>(li)],
+                        DSN_FONT_SMALL, DSN_ALIGN_LEFT, 0);
+      }
+      dy += lineStep;
+    }
+
+    if (endLine < static_cast<int>(descLines.size())) {
+      neu::drawDownTriangle(w / 2, ctaY - 12);
+    }
+
+    // Bottom CTA button or external-only info box
+    if (downloadable) {
+      const char* label = entry.installed ? "Reinstall Story" : "Install Story";
+      neu::drawPrimaryButton(neu::kGutter, ctaY, ctaW, ctaH, label, kShadowOff);
+      const char* hints = entry.installed ? "Back\nReinstall\nUp\nDown" : "Back\nInstall\nUp\nDown";
+      dsn_button_hints(hints, static_cast<int>(std::strlen(hints)));
+    } else {
+      neu::drawBox(neu::kGutter, ctaY, contentW, ctaH, 3, 0);
+      auto infoLines = wrapLines(
+          "Convert locally with eenky on your computer, then upload the .eenk via File Manager.",
+          contentW - 24, DSN_FONT_SMALL, 0, 3);
+      int iy = ctaY + std::max(8, (ctaH - static_cast<int>(infoLines.size()) * (smallH + 2)) / 2);
+      for (const auto& il : infoLines) {
+        drawTextClamped(neu::kGutter + 12, iy, contentW - 24, smallH, il,
+                        DSN_FONT_SMALL, DSN_ALIGN_CENTER, 0);
+        iy += smallH + 2;
+      }
+      static const char kHints[] = "Back\n\nUp\nDown";
+      dsn_button_hints(kHints, static_cast<int>(sizeof(kHints) - 1));
+    }
+
+    dsn_refresh();
+  };
+
+  auto triggerInstall = [&]() {
+    std::string binPath;
+    std::string errMsg;
+    InstallOutcome outcome = InstallOutcome::Error;
+    if (entry.installType == CatalogInstallType::Files) {
+      outcome = installLooseFilesStory(dev, entry, binPath, errMsg);
+    } else if (entry.installType == CatalogInstallType::EenkPackage) {
+      outcome = installEenkPackageStory(dev, entry, binPath, errMsg);
+    }
+
+    if (outcome == InstallOutcome::Cancelled) {
+      // Do NOT return directly: dessen queues DSN_EV_BACK for the cancelling Back
+      // press, so redraw (held off-screen by host) and let the loop consume Back.
+      draw();
+      return;
+    }
+    if (outcome == InstallOutcome::Success) {
+      entry.installed = true;
+      result.installedAny = true;
+      if (!binPath.empty()) result.lastInstalledBinPath = binPath;
+      runNoticeScreen(dev, "Story Catalog", "Installed", entry.title,
+                      "Ready to play in your Library.", /*offerRetry=*/false);
+      draw();
+      return;
+    }
+    runNoticeScreen(dev, "Story Catalog", "Install Failed", entry.title,
+                    errMsg.empty() ? "Could not install story." : errMsg, /*offerRetry=*/false);
+    draw();
+  };
+
+  draw();
+  for (;;) {
+    const unsigned ev = dsn_wait_event();
+    const unsigned type = DSN_EV_TYPE(ev);
+    if (type == DSN_EV_BACK) return;
+
+    int descTop = 0;
+    int visLines = 1;
+    computeDescMetrics(descTop, visLines);
+    const int maxScroll = std::max(0, static_cast<int>(descLines.size()) - visLines);
+    const int step = std::max(1, visLines - 1);
+
+    if ((type == DSN_EV_PREV || type == DSN_EV_SWIPE_DOWN) && scrollTop > 0) {
+      scrollTop = std::max(0, scrollTop - step);
+      draw();
+    } else if ((type == DSN_EV_NEXT || type == DSN_EV_SWIPE_UP) && scrollTop < maxScroll) {
+      scrollTop = std::min(maxScroll, scrollTop + step);
+      draw();
+    } else if (type == DSN_EV_CONFIRM && downloadable) {
+      triggerInstall();
+    } else if (type == DSN_EV_TAP) {
+      const int tx = static_cast<int>(DSN_EV_X(ev));
+      const int ty = static_cast<int>(DSN_EV_Y(ev));
+      if (downloadable && ty >= ctaY && ty < ctaY + ctaH + kShadowOff &&
+          tx >= neu::kGutter && tx < neu::kGutter + ctaW) {
+        triggerInstall();
+      } else if (ty >= descTop && ty < ctaY && maxScroll > 0) {
+        if (ty < descTop + (ctaY - descTop) / 2 && scrollTop > 0) {
+          scrollTop = std::max(0, scrollTop - step);
+          draw();
+        } else if (scrollTop < maxScroll) {
+          scrollTop = std::min(maxScroll, scrollTop + step);
+          draw();
+        }
+      }
+    }
+  }
+}
+
+}  // namespace
+
+CatalogResult runStoryCatalog(const dsn_device_info& dev,
+                              const std::vector<StoryEntry>& installedEntries) {
+  CatalogResult result;
+  std::vector<CatalogEntry> entries;
+
+  // 1. Connect Wi-Fi and download catalog.json (with Retry on transient failure).
+  for (;;) {
+    drawStatusBoxScreen(dev, "Story Catalog", "Wi-Fi", "Connecting to Wi-Fi...",
+                        "Using your saved CrossPoint Wi-Fi network.", "Back\n\n\n");
+    const int wrc = dsn_wifi_connect();
+    if (wrc == DSN_ERR_UNAVAILABLE) {
+      runNoticeScreen(dev, "Story Catalog", "No Wi-Fi Saved",
+                      "No Wi-Fi network configured",
+                      "Connect to Wi-Fi in CrossPoint Settings first, or upload .eenk files via File Manager.",
+                      /*offerRetry=*/false);
+      return result;
+    }
+    if (wrc < 0) {
+      if (!runNoticeScreen(dev, "Story Catalog", "Wi-Fi Error",
+                           "Could not connect to Wi-Fi",
+                           "Check your router or Wi-Fi settings and try again.",
+                           /*offerRetry=*/true)) {
+        return result;
+      }
+      continue;
+    }
+
+    drawStatusBoxScreen(dev, "Story Catalog", "Story Catalog", "Loading story catalog...",
+                        "Fetching official eenk stories...", "Back\n\n\n");
+
+    std::vector<char> buf(kCatalogBufCap);
+    int reqLen = dsn_request_get(buf.data(), static_cast<int>(buf.size()), kCatalogUrl);
+    int httpStatus = 0;
+    int bodyLen = dsn_request_send(buf.data(), static_cast<int>(buf.size()), reqLen, "", 0, &httpStatus);
+
+    PerfLog::logf("CATALOG_FETCH status=%d bytes=%d", httpStatus, bodyLen);
+    PerfLog::flush();
+
+    if (bodyLen <= 0 || httpStatus != 200 ||
+        !parseCatalogJson(buf.data(), static_cast<size_t>(bodyLen), entries) ||
+        entries.empty()) {
+      char detail[96];
+      if (bodyLen < 0) {
+        std::snprintf(detail, sizeof(detail), "Network request failed (error %d).", bodyLen);
+      } else if (httpStatus != 200) {
+        std::snprintf(detail, sizeof(detail), "Server returned HTTP %d.", httpStatus);
+      } else {
+        std::snprintf(detail, sizeof(detail), "Could not parse catalog response.");
+      }
+      if (!runNoticeScreen(dev, "Story Catalog", "Catalog Error",
+                           "Could not load catalog", detail, /*offerRetry=*/true)) {
+        return result;
+      }
+      continue;
+    }
+    break;
+  }
+
+  markInstalledEntries(entries, installedEntries);
+
+  // 2. Paged neubrutalist Catalog list.
+  const int w = dev.width;
+  const int h = dev.height;
+  const int bodyH = dsn_line_height(DSN_FONT_BODY);
+  const int smallH = dsn_line_height(DSN_FONT_SMALL);
+  const int barH = bodyH + 16;
+  const int contentTop = 8 + barH + 16;
+  const int bottomLimit = h - static_cast<int>(dev.hint_height) - 24;
+  const int avail = std::max(100, bottomLimit - contentTop);
+  const int minCard = std::max(108, bodyH * 2 + smallH * 2 + 30);
+  const int cardH = std::min(156, std::max(minCard, (avail - kCardGap * 3) / 4));
+  const int perPage = std::max(1, (avail + kCardGap) / (cardH + kCardGap));
+  const int cardX = neu::kGutter;
+  const int cardW = w - neu::kGutter * 2 - kShadowOff;
+
+  int selected = 0;
+  int pageOffset = 0;
+
+  auto drawList = [&]() {
+    const int count = static_cast<int>(entries.size());
+    const int totalPages = std::max(1, (count + perPage - 1) / perPage);
+    const int curPage = pageOffset / perPage + 1;
+
+    char rightBuf[32];
+    if (totalPages > 1) {
+      std::snprintf(rightBuf, sizeof(rightBuf), "%d / %d", curPage, totalPages);
+    } else {
+      std::snprintf(rightBuf, sizeof(rightBuf), "%d %s", count, count == 1 ? "story" : "stories");
+    }
+    drawCatalogTopBar(dev, "Story Catalog", rightBuf);
+
+    if (pageOffset > 0) {
+      neu::drawUpTriangle(w / 2, 8 + barH + 5);
+    }
+
+    const int endIdx = std::min(count, pageOffset + perPage);
+    for (int i = pageOffset; i < endIdx; ++i) {
+      const CatalogEntry& e = entries[static_cast<size_t>(i)];
+      const int y = contentTop + (i - pageOffset) * (cardH + kCardGap);
+      const bool isSel = (i == selected);
+      const int borderW = isSel ? 4 : 3;
+
+      neu::drawBox(cardX, y, cardW, cardH, borderW, isSel ? kShadowOff : 0);
+
+      const int inX = cardX + borderW + 14;
+      const int inY = y + borderW;
+      const int inW = cardW - borderW * 2 - 28;
+      const int inH = cardH - borderW * 2;
+      const int lineGap = 2;
+      const bool hasAuthor = !e.author.empty();
+      const int badgeH = smallH + 6;
+      const int metaH = (hasAuthor ? (4 + smallH) : 0) + 6 + badgeH;
+      const int availTitleH = inH - 12 - metaH;
+      const int maxTitleLines =
+          std::max(1, std::min(2, (availTitleH + lineGap) / (bodyH + lineGap)));
+      const auto titleLines =
+          wrapLines(e.title, inW, DSN_FONT_BODY, DSN_TEXT_BOLD, maxTitleLines);
+
+      int blockH = static_cast<int>(titleLines.size()) * (bodyH + lineGap) - lineGap + metaH;
+      int ty = inY + std::max(6, (inH - blockH) / 2);
+
+      for (size_t li = 0; li < titleLines.size(); ++li) {
+        drawTextClamped(inX, ty, inW, bodyH, titleLines[li],
+                        DSN_FONT_BODY, DSN_ALIGN_LEFT, DSN_TEXT_BOLD);
+        ty += bodyH + (li + 1 < titleLines.size() ? lineGap : 0);
+      }
+
+      if (hasAuthor) {
+        ty += 4;
+        drawTextClamped(inX, ty, inW, smallH, e.author, DSN_FONT_SMALL, DSN_ALIGN_LEFT, 0);
+        ty += smallH;
+      }
+
+      ty += 6;
+      if (e.installed) {
+        const std::string tag = "Installed";
+        const int tagW = std::min(inW, measureTextW(tag, DSN_FONT_SMALL, DSN_TEXT_BOLD) + 16);
+        dsn_fill(inX, ty, tagW, badgeH, DSN_BLACK);
+        drawTextClamped(inX + 8, ty, tagW - 16, badgeH, tag,
+                        DSN_FONT_SMALL, DSN_ALIGN_CENTER, DSN_TEXT_BOLD | DSN_TEXT_INVERTED);
+      } else {
+        std::string status;
+        if (e.installType == CatalogInstallType::Files) {
+          char buf[48];
+          std::snprintf(buf, sizeof(buf), "Install (%u files)",
+                        static_cast<unsigned>(e.fileUrls.size()));
+          status = buf;
+        } else if (e.installType == CatalogInstallType::EenkPackage) {
+          status = "Install (.eenk)";
+        } else {
+          status = "Convert with eenky";
+        }
+        drawTextClamped(inX, ty, inW, badgeH, status, DSN_FONT_SMALL, DSN_ALIGN_LEFT, 0);
+      }
+    }
+
+    if (endIdx < count) {
+      neu::drawDownTriangle(w / 2, bottomLimit + 8);
+    }
+
+    static const char kHints[] = "Back\nDetails\nUp\nDown";
+    dsn_button_hints(kHints, static_cast<int>(sizeof(kHints) - 1));
+    dsn_refresh();
+  };
+
+  drawList();
+  for (;;) {
+    const unsigned ev = dsn_wait_event();
+    const unsigned type = DSN_EV_TYPE(ev);
+    const int count = static_cast<int>(entries.size());
+
+    if (type == DSN_EV_BACK) return result;
+
+    if (type == DSN_EV_PREV && selected > 0) {
+      --selected;
+      if (selected < pageOffset) pageOffset = (selected / perPage) * perPage;
+      drawList();
+    } else if (type == DSN_EV_NEXT && selected + 1 < count) {
+      ++selected;
+      if (selected >= pageOffset + perPage) pageOffset = (selected / perPage) * perPage;
+      drawList();
+    } else if (type == DSN_EV_SWIPE_DOWN || type == DSN_EV_SWIPE_RIGHT) {
+      if (pageOffset > 0) {
+        pageOffset = std::max(0, pageOffset - perPage);
+        selected = pageOffset;
+        drawList();
+      }
+    } else if (type == DSN_EV_SWIPE_UP || type == DSN_EV_SWIPE_LEFT) {
+      if (pageOffset + perPage < count) {
+        pageOffset += perPage;
+        selected = pageOffset;
+        drawList();
+      }
+    } else if (type == DSN_EV_CONFIRM) {
+      runStoryDetail(dev, entries[static_cast<size_t>(selected)], result);
+      drawList();
+    } else if (type == DSN_EV_TAP) {
+      const int tx = static_cast<int>(DSN_EV_X(ev));
+      const int ty = static_cast<int>(DSN_EV_Y(ev));
+      if (pageOffset > 0 && ty >= 8 + barH && ty < contentTop) {
+        pageOffset = std::max(0, pageOffset - perPage);
+        selected = pageOffset;
+        drawList();
+        continue;
+      }
+      if (pageOffset + perPage < count && ty >= bottomLimit) {
+        pageOffset += perPage;
+        selected = pageOffset;
+        drawList();
+        continue;
+      }
+      const int endIdx = std::min(count, pageOffset + perPage);
+      if (tx >= cardX && tx < cardX + cardW) {
+        for (int i = pageOffset; i < endIdx; ++i) {
+          const int ry = contentTop + (i - pageOffset) * (cardH + kCardGap);
+          if (ty >= ry && ty < ry + cardH) {
+            selected = i;
+            runStoryDetail(dev, entries[static_cast<size_t>(selected)], result);
+            drawList();
+            break;
+          }
+        }
+      }
+    }
+  }
+}
+
+}  // namespace eenk_dsn

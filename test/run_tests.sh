@@ -182,11 +182,14 @@ if [[ -f "$STAGING/stories/love/story.bin" ]]; then
   cp "$STAGING/stories/love"/* "$SET_STG/stories/love/"
   cp "$ROOT/assets/fonts"/*.epdfont "$SET_STG/app/fonts/"
 
-  # 9a. Library Menu (C) -> About & Help (nc) -> Back (b) -> Settings (pc) ->
+  # 9a. Library Menu (C) -> [0: Story Catalog, 1: Settings, 2: About & Help]
+  #     -> About & Help (nnc) -> Back (b) -> Settings (pc) ->
   #     toggle Default font to Serif (nc) -> Back (b) -> Back to Library (b) -> Exit (b)
-  lib_out="$(printf "Cncbpcncbbb" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
+  lib_out="$(printf "Cnncbpcncbbb" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
     DESSEN_TRACE=detail DESSEN_FS_ROOT="$SET_STG" "$RUNNER" "$APP")"
   echo "$lib_out" | grep -q "ABOUT & HELP" || { echo "FAIL: missing About & Help modal"; exit 1; }
+  echo "$lib_out" | grep -q "Story Catalog" || { echo "FAIL: missing Story Catalog mention in Menu/Help"; exit 1; }
+  echo "$lib_out" | grep -q "File Manager" || { echo "FAIL: missing File Manager mention in Help"; exit 1; }
   echo "$lib_out" | grep -q "https://t0mg.github.io/eenk/" || { echo "FAIL: missing eenk URL in Help"; exit 1; }
   echo "$lib_out" | grep -q "src 29x29" || { echo "FAIL: missing 29x29 QR code bitmap in Help"; exit 1; }
   echo "$lib_out" | grep -q "Use story font" || { echo "FAIL: missing 'Use story font' setting"; exit 1; }
@@ -224,8 +227,89 @@ if [[ -f "$STAGING/stories/love/story.bin" ]]; then
   echo "  PASS"
 fi
 
+if [[ -f "$ROOT/../eenk/docs/catalog.json" && -f "$STAGING/stories/the_intercept/story.bin" ]]; then
+  # 10. Built-in Story Catalog:
+  #     10a: Empty Library CTA (brand-new SD with no /stories/) -> Wi-Fi -> Catalog ->
+  #          install loose-file story (The Intercept) -> falls back to appDir -> appears in Library.
+  #     10b: Library Menu -> Story Catalog -> install .eenk DEFLATE ZIP (Panique a Mandonez) ->
+  #          unpacks into /stories/ -> catalog_tmp.eenk removed -> appears in Library.
+  echo "[test 10] Built-in Story Catalog (empty CTA, Menu entry, loose files + .eenk ZIP)..."
+  NET_STG="$STAGING/net_fixtures"
+  rm -rf "$NET_STG"
+  mkdir -p "$NET_STG/t0mg.github.io/eenk/assets/stories/the_intercept" \
+           "$NET_STG/blog.smwhr.net/share/mandonez"
+  cp "$ROOT/../eenk/docs/catalog.json" "$NET_STG/t0mg.github.io/eenk/catalog.json"
+  cp "$STAGING/stories/the_intercept"/* "$NET_STG/t0mg.github.io/eenk/assets/stories/the_intercept/"
+
+  # Build a real DEFLATE .eenk package fixture containing valid eenk .bin + .media
+  python3 - "$STAGING/stories/the_intercept/story.bin" \
+            "$STAGING/stories/the_intercept/story.media" \
+            "$NET_STG/blog.smwhr.net/share/mandonez/PaniqueAMandonez.eenk" <<'PY'
+import sys, zipfile
+bin_path, media_path, out_zip = sys.argv[1], sys.argv[2], sys.argv[3]
+data = bytearray(open(bin_path, "rb").read())
+# Patch StoryMetadata title (bytes 8..71) to "Panique à Mandonez" so folderName == panique_mandonez
+title = "Panique \u00e0 Mandonez".encode("utf-8")
+data[8:72] = title + b"\x00" * (64 - len(title))
+with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    zf.writestr("PaniqueAMandonez.bin", bytes(data))
+    zf.write(media_path, "PaniqueAMandonez.media")
+    zf.writestr("__MACOSX/._PaniqueAMandonez.bin", b"junk")
+PY
+
+  # 10a. Brand-new empty SD (no /stories/ dir): snapshot empty CTA, then launch Catalog via Confirm (c),
+  #      select The Intercept (nn -> c), install (c -> OK c -> Back b -> Back b), exit Library (b).
+  CAT_EMPTY="$STAGING/cat_empty"
+  rm -rf "$CAT_EMPTY" && mkdir -p "$CAT_EMPTY/app"
+  empty_snap_out="$(printf "b" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
+    DESSEN_FS_ROOT="$CAT_EMPTY" DESSEN_SNAPSHOT="$ROOT/build/test_empty_library.png" \
+    "$RUNNER" "$APP")"
+  echo "$empty_snap_out" | grep -q "No stories yet" || { echo "FAIL: missing empty library heading"; exit 1; }
+  echo "$empty_snap_out" | grep -q "Browse Story Catalog" || { echo "FAIL: missing empty library Catalog CTA"; exit 1; }
+
+  # Snapshot catalog list screen
+  printf "c" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
+    DESSEN_FS_ROOT="$CAT_EMPTY" DESSEN_NET_ROOT="$NET_STG" \
+    DESSEN_SNAPSHOT="$ROOT/build/test_catalog_list.png" "$RUNNER" "$APP" >/dev/null
+
+  # Install The Intercept from empty CTA -> falls back to appDir/the_intercept.{bin,media} + SpecialElite.epdfont
+  cat_out="$(printf "cnnc""ccbbb" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
+    DESSEN_FS_ROOT="$CAT_EMPTY" DESSEN_NET_ROOT="$NET_STG" "$RUNNER" "$APP")"
+  echo "$cat_out" | grep -q "Story Catalog" || { echo "FAIL: Catalog screen did not open"; exit 1; }
+  echo "$cat_out" | grep -q "The Intercept" || { echo "FAIL: The Intercept missing in Catalog/Library"; exit 1; }
+  echo "$cat_out" | grep -q "Ready to play in your Library" || { echo "FAIL: missing Installed confirmation"; exit 1; }
+  [[ -f "$CAT_EMPTY/app/the_intercept.bin" ]] || { echo "FAIL: Tier 3 the_intercept.bin not written"; exit 1; }
+  [[ -f "$CAT_EMPTY/app/the_intercept.media" ]] || { echo "FAIL: Tier 3 the_intercept.media not written"; exit 1; }
+  [[ -f "$CAT_EMPTY/app/SpecialElite.epdfont" ]] || { echo "FAIL: Tier 3 SpecialElite.epdfont not written"; exit 1; }
+
+  # Verify the Tier 3 installed story is discovered and playable from Library!
+  play_out="$(printf "cb" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
+    DESSEN_FS_ROOT="$CAT_EMPTY" "$RUNNER" "$APP")"
+  echo "$play_out" | grep -q "The Intercept" || { echo "FAIL: Tier 3 story not visible in Library"; exit 1; }
+  [[ -f "$CAT_EMPTY/app/save-the_intercept.sav" ]] || { echo "FAIL: Tier 3 story did not save to save-the_intercept.sav"; exit 1; }
+
+  # 10b. Library Menu -> Story Catalog -> install .eenk ZIP (Panique a Mandonez) into existing /stories/
+  CAT_MENU="$STAGING/cat_menu"
+  rm -rf "$CAT_MENU" && mkdir -p "$CAT_MENU/stories/love" "$CAT_MENU/app"
+  cp "$STAGING/stories/love"/* "$CAT_MENU/stories/love/"
+
+  # Snapshot Story Detail screen for Panique a Mandonez (Menu C -> Catalog c -> 6x n -> Details c)
+  printf "Ccnnnnnnc" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
+    DESSEN_FS_ROOT="$CAT_MENU" DESSEN_NET_ROOT="$NET_STG" \
+    DESSEN_SNAPSHOT="$ROOT/build/test_catalog_detail.png" "$RUNNER" "$APP" >/dev/null
+
+  # Install Panique a Mandonez .eenk ZIP (Menu C -> Catalog c -> 6x n -> Details c -> Install c -> OK c -> Back b -> Back b -> Exit b)
+  eenk_out="$(printf "Ccnnnnnncccbbb" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
+    DESSEN_FS_ROOT="$CAT_MENU" DESSEN_NET_ROOT="$NET_STG" "$RUNNER" "$APP")"
+  echo "$eenk_out" | grep -q "Ready to play in your Library" || { echo "FAIL: .eenk install did not succeed"; exit 1; }
+  [[ -f "$CAT_MENU/stories/panique_mandonez.bin" ]] || { echo "FAIL: Tier 2 panique_mandonez.bin not unpacked"; exit 1; }
+  [[ -f "$CAT_MENU/stories/panique_mandonez.media" ]] || { echo "FAIL: Tier 2 panique_mandonez.media not unpacked"; exit 1; }
+  [[ ! -f "$CAT_MENU/app/catalog_tmp.eenk" ]] || { echo "FAIL: catalog_tmp.eenk was not cleaned up"; exit 1; }
+  echo "  PASS"
+fi
+
 if command -v node >/dev/null 2>&1 && [[ -f "$ROOT/test/test_plugin.js" ]]; then
-  echo "[test 10] WebUI plugin.js (.eenk unpack, catalog, CrossPoint HTTP contract)..."
+  echo "[test 11] WebUI plugin.js (.eenk unpack, catalog, CrossPoint HTTP contract)..."
   node "$ROOT/test/test_plugin.js"
 fi
 

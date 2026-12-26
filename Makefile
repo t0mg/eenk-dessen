@@ -59,6 +59,7 @@ OPT_FLAGS  := -Os -ffunction-sections -fdata-sections \
 
 INCLUDES := -Isrc \
             -I$(DESSEN_DIR)/sdk \
+            -I$(FREEINK_SDK)/libs/book/FreeInkBook/include \
             -I$(EENK_DIR)/lib/EenkCore/src \
             -I$(EENK_DIR)/lib/Utf8/src \
             -I$(INKCPP_DIR) \
@@ -95,6 +96,7 @@ LDLIBS := -Wl,--start-group \
 APP_ASM_SRCS := src/runtime/crt0.S
 APP_CXX_SRCS := $(wildcard src/*.cpp) $(wildcard src/runtime/*.cpp)
 
+MINIZ_SRC     := $(FREEINK_SDK)/libs/book/FreeInkBook/src/vendor/miniz_impl.c
 EENKCORE_SRCS := $(wildcard $(EENK_DIR)/lib/EenkCore/src/eenk/*.cpp)
 UTF8_SRCS     := $(EENK_DIR)/lib/Utf8/src/Utf8.cpp
 
@@ -103,6 +105,7 @@ INKCPP_SRCS := $(wildcard $(INKCPP_DIR)/inkcpp/*.cpp) \
 
 OBJS := $(patsubst %.S,$(OUT)/obj/%.o,$(APP_ASM_SRCS)) \
         $(patsubst %.cpp,$(OUT)/obj/%.o,$(APP_CXX_SRCS)) \
+        $(OUT)/obj/miniz/miniz_impl.o \
         $(patsubst $(EENK_DIR)/%.cpp,$(OUT)/obj/eenk/%.o,$(EENKCORE_SRCS)) \
         $(patsubst $(EENK_DIR)/%.cpp,$(OUT)/obj/eenk/%.o,$(UTF8_SRCS)) \
         $(patsubst $(INKCPP_DIR)/%.cpp,$(OUT)/obj/inkcpp/%.o,$(INKCPP_SRCS))
@@ -123,6 +126,10 @@ $(OUT)/obj/%.o: %.S $(DESSEN_DIR)/sdk/dessen_calls.h
 $(OUT)/obj/%.o: %.cpp $(DESSEN_DIR)/sdk/dessen_calls.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(OUT)/obj/miniz/miniz_impl.o: $(MINIZ_SRC)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare -Wno-implicit-fallthrough -c $< -o $@
 
 $(OUT)/obj/eenk/%.o: $(EENK_DIR)/%.cpp $(DESSEN_DIR)/sdk/dessen_calls.h
 	@mkdir -p $(dir $@)

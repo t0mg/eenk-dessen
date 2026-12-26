@@ -245,7 +245,10 @@ std::string makeAppSavePath(const char* storyBinPath) {
     std::string parent = (prevSlash == std::string::npos)
                              ? path.substr(0, lastSlash)
                              : path.substr(prevSlash + 1, lastSlash - prevSlash - 1);
-    if (!parent.empty() && parent != "stories" && parent != "eenk") {
+    const std::string ad = appDir();
+    const size_t adSlash = ad.find_last_of('/');
+    const std::string appLeaf = (adSlash == std::string::npos) ? ad : ad.substr(adSlash + 1);
+    if (!parent.empty() && parent != "stories" && parent != "eenk" && parent != appLeaf) {
       stem = parent;
     }
   }

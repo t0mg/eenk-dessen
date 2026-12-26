@@ -134,6 +134,19 @@ inline void drawSaveIcon(int x, int y, int color = DSN_BLACK) {
              14, 14, DSN_BITMAP_BW, DSN_BITMAP_CENTER, color, 0);
 }
 
+// High-contrast neubrutalist primary CTA button: hard offset shadow, 4px black
+// frame, crisp 3px white inset border, and solid black core with white bold text.
+inline void drawPrimaryButton(int x, int y, int w, int h, const char* label,
+                              int shadowOff = 6) {
+  if (w <= 20 || h <= 20 || !label) return;
+  drawBox(x, y, w, h, 4, shadowOff);
+  dsn_fill(x + 7, y + 7, w - 14, h - 14, DSN_BLACK);
+  drawRightTriangle(x + 18, y + h / 2, DSN_WHITE);
+  const int len = std::min(199, static_cast<int>(std::strlen(label)));
+  dsn_text_box(x + 34, y + 7, w - 48, h - 14, label, len,
+               DSN_FONT_BODY, DSN_ALIGN_CENTER, 1, DSN_TEXT_BOLD | DSN_TEXT_INVERTED);
+}
+
 // Neubrutalist battery widget matching eenk's BatteryWidget (solid body + nub,
 // right-side depletion cutout, and "%d%%" / "CHRG %d%%" label to its left).
 // Right-aligned to `rightX` and vertically centered in [barY, barY + barH).
