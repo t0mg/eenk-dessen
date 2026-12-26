@@ -637,7 +637,26 @@ async function run() {
       manifest.files.includes('DETAILS.md')
   );
 
-  console.log('  PASS (all plugin.js unit, merge, ENKM thumbnail & HTTP contract tests passed)');
+  // 12. Validate WebUI i18n (EN & FR key + placeholder parity)
+  assert.strictEqual(plugin.detectWebLocale('fr'), 'fr');
+  assert.strictEqual(plugin.detectWebLocale('fr-FR'), 'fr');
+  assert.strictEqual(plugin.detectWebLocale('FR_CA'), 'fr');
+  assert.strictEqual(plugin.detectWebLocale('en-US'), 'en');
+  assert.strictEqual(plugin.detectWebLocale('de-DE'), 'en');
+  const enKeys = Object.keys(plugin.I18N_STRINGS.en);
+  const frKeys = Object.keys(plugin.I18N_STRINGS.fr);
+  assert.deepStrictEqual(frKeys.slice().sort(), enKeys.slice().sort());
+  for (const k of enKeys) {
+    const enVars = (plugin.I18N_STRINGS.en[k].match(/\{[a-zA-Z0-9_]+\}/g) || []).sort();
+    const frVars = (plugin.I18N_STRINGS.fr[k].match(/\{[a-zA-Z0-9_]+\}/g) || []).sort();
+    assert.deepStrictEqual(frVars, enVars, `placeholder mismatch for i18n key ${k}`);
+  }
+  assert.strictEqual(
+    plugin.translate('fr', 'installedBanner', { title: 'PSYPHON', dir: '/stories/psyphon', n: 4, size: '250.0 KB' }),
+    '« PSYPHON » installée dans /stories/psyphon/ (4 fichiers, 250.0 KB)'
+  );
+
+  console.log('  PASS (all plugin.js unit, merge, ENKM thumbnail, i18n & HTTP contract tests passed)');
 }
 
 run().catch((err) => {

@@ -1,4 +1,5 @@
 #include "SettingsModal.h"
+#include "i18n/I18n.h"
 
 #include <algorithm>
 #include <cstring>
@@ -47,7 +48,7 @@ bool runSettingsModal(const dsn_device_info& dev, AppSettings& settings,
   neu::ModalRect modal{};
 
   auto drawModal = [&]() {
-    modal = neu::drawCenteredModalFrame(dev, baseW, contentH, bounds, "Settings");
+    modal = neu::drawCenteredModalFrame(dev, baseW, contentH, bounds, i18n::tr(StrId::SET_TITLE));
 
     for (size_t i = 0; i < ids.size(); ++i) {
       const int y = modal.innerY + static_cast<int>(i) * rowH;
@@ -61,12 +62,13 @@ bool runSettingsModal(const dsn_device_info& dev, AppSettings& settings,
       const char* value = "";
       switch (ids[i]) {
         case SettingId::UseStoryFont:
-          label = "Use story font";
-          value = settings.customFonts ? "Yes" : "No";
+          label = i18n::tr(StrId::SET_USE_STORY_FONT);
+          value = settings.customFonts ? i18n::tr(StrId::SET_YES) : i18n::tr(StrId::SET_NO);
           break;
         case SettingId::DefaultFont:
-          label = "Default font";
-          value = (settings.defaultFont == DefaultFont::Serif) ? "Serif" : "Sans";
+          label = i18n::tr(StrId::SET_DEFAULT_FONT);
+          value = (settings.defaultFont == DefaultFont::Serif) ? i18n::tr(StrId::SET_FONT_SERIF)
+                                                               : i18n::tr(StrId::SET_FONT_SANS);
           break;
       }
 
@@ -79,16 +81,16 @@ bool runSettingsModal(const dsn_device_info& dev, AppSettings& settings,
                      value, DSN_FONT_BODY, DSN_ALIGN_RIGHT, valFlags);
     }
 
-    static const char kHints[] = "Back\nToggle\nUp\nDown";
-    dsn_button_hints(kHints, static_cast<int>(sizeof(kHints) - 1));
+    const char* hints = i18n::tr(StrId::HINT_SETTINGS);
+    dsn_button_hints(hints, static_cast<int>(std::strlen(hints)));
     dsn_refresh();
   };
 
   auto drawApplying = [&]() {
-    modal = neu::drawCenteredModalFrame(dev, baseW, contentH, bounds, "Settings");
+    modal = neu::drawCenteredModalFrame(dev, baseW, contentH, bounds, i18n::tr(StrId::SET_TITLE));
     const int bodyAreaH = std::max(bodyH, (modal.y + modal.h - neu::kModalBorder) - modal.innerY);
     drawTextSingle(modal.innerX + 16, modal.innerY, modal.innerW - 32, bodyAreaH,
-                   "Loading font...", DSN_FONT_BODY, DSN_ALIGN_CENTER, 0);
+                   i18n::tr(StrId::SET_LOADING_FONT), DSN_FONT_BODY, DSN_ALIGN_CENTER, 0);
     dsn_refresh();
   };
 

@@ -5,6 +5,7 @@
 #include "EenkUnpacker.h"
 #include "NeuUi.h"
 #include "PerfLog.h"
+#include "i18n/I18n.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -270,7 +271,8 @@ void drawCatalogTopBar(const dsn_device_info& dev, const std::string& title,
 // Wi-Fi connect, catalog fetch, or file download per dessen guidelines).
 void drawStatusBoxScreen(const dsn_device_info& dev, const std::string& topTitle,
                          const std::string& boxHeader, const std::string& line1,
-                         const std::string& line2 = {}, const char* hints = "Back\n\n\n") {
+                         const std::string& line2 = {}, const char* hints = nullptr) {
+  if (!hints) hints = i18n::tr(StrId::HINT_STATUS_BACK);
   drawCatalogTopBar(dev, topTitle, "");
 
   const int w = dev.width;
@@ -294,7 +296,7 @@ void drawStatusBoxScreen(const dsn_device_info& dev, const std::string& topTitle
 
   neu::drawBox(x, y, dlgW, dlgH, neu::kModalBorder, neu::kModalShadow);
   dsn_fill(x, y, dlgW, hdrH, DSN_BLACK);
-  const std::string upper = neu::asciiUpper(boxHeader.c_str());
+  const std::string upper = neu::utf8Upper(boxHeader.c_str());
   drawTextClamped(x + 12, y, dlgW - 24, hdrH, upper,
                   DSN_FONT_BODY, DSN_ALIGN_CENTER, DSN_TEXT_BOLD | DSN_TEXT_INVERTED);
 
@@ -355,7 +357,7 @@ bool runNoticeScreen(const dsn_device_info& dev, const std::string& topTitle,
     drawCatalogTopBar(dev, topTitle, "");
     neu::drawBox(x, y, dlgW, dlgH, neu::kModalBorder, neu::kModalShadow);
     dsn_fill(x, y, dlgW, hdrH, DSN_BLACK);
-    const std::string upper = neu::asciiUpper(header.c_str());
+    const std::string upper = neu::utf8Upper(header.c_str());
     drawTextClamped(x + 12, y, dlgW - 24, hdrH, upper,
                     DSN_FONT_BODY, DSN_ALIGN_CENTER, DSN_TEXT_BOLD | DSN_TEXT_INVERTED);
 
@@ -385,14 +387,14 @@ bool runNoticeScreen(const dsn_device_info& dev, const std::string& topTitle,
     };
 
     if (offerRetry) {
-      drawBtn(btnX0, btnW, "Retry", sel == 0);
-      drawBtn(btnX0 + btnW + btnGap, btnW, "Back", sel == 1);
-      static const char kHints[] = "Back\nSelect\nLeft\nRight";
-      dsn_button_hints(kHints, static_cast<int>(sizeof(kHints) - 1));
+      drawBtn(btnX0, btnW, i18n::tr(StrId::BTN_RETRY), sel == 0);
+      drawBtn(btnX0 + btnW + btnGap, btnW, i18n::tr(StrId::BTN_BACK), sel == 1);
+      const char* hints = i18n::tr(StrId::HINT_NOTICE_RETRY);
+      dsn_button_hints(hints, static_cast<int>(std::strlen(hints)));
     } else {
-      drawBtn(btnX0, btnW, "OK", true);
-      static const char kHints[] = "Back\nOK\n\n";
-      dsn_button_hints(kHints, static_cast<int>(sizeof(kHints) - 1));
+      drawBtn(btnX0, btnW, i18n::tr(StrId::BTN_OK), true);
+      const char* hints = i18n::tr(StrId::HINT_NOTICE_OK);
+      dsn_button_hints(hints, static_cast<int>(std::strlen(hints)));
     }
     dsn_refresh();
   };
@@ -560,11 +562,11 @@ bool validateBinFile(const std::string& binPath) {
 
 std::string errorCodeDescription(int rc) {
   switch (rc) {
-    case DSN_ERR_DENIED: return "Access denied by server (HTTP 401/403).";
-    case DSN_ERR_TOO_BIG: return "File is too large for this device.";
-    case DSN_ERR_UNAVAILABLE: return "Network or storage unavailable.";
-    case DSN_ERR_INVALID: return "Invalid download URL or destination.";
-    default: return "Download failed (check Wi-Fi connection).";
+    case DSN_ERR_DENIED: return i18n::tr(StrId::CAT_ERR_DENIED);
+    case DSN_ERR_TOO_BIG: return i18n::tr(StrId::CAT_ERR_TOO_BIG);
+    case DSN_ERR_UNAVAILABLE: return i18n::tr(StrId::CAT_ERR_UNAVAILABLE);
+    case DSN_ERR_INVALID: return i18n::tr(StrId::CAT_ERR_INVALID_URL);
+    default: return i18n::tr(StrId::CAT_ERR_DL_FAILED);
   }
 }
 
@@ -598,7 +600,7 @@ InstallOutcome installLooseFilesStory(const dsn_device_info& dev, const CatalogE
             });
 
   if (jobs.empty() || jobs[0].plan.kind != eenk::PackageEntryKind::StoryBin) {
-    outError = "Catalog entry is missing a .bin story file.";
+    outError = i18n::tr(StrId::CAT_ERR_MISSING_BIN);
     return InstallOutcome::Error;
   }
 
@@ -625,10 +627,10 @@ InstallOutcome installLooseFilesStory(const dsn_device_info& dev, const CatalogE
 
   for (int idx = 0; idx < total; ++idx) {
     const auto& job = jobs[static_cast<size_t>(idx)];
-    char sub[96];
-    std::snprintf(sub, sizeof(sub), "Downloading %s (%d / %d)...",
-                  job.sourceName.c_str(), idx + 1, total);
-    drawStatusBoxScreen(dev, "Story Catalog", "Installing", entry.title, sub, "Cancel\n\n\n");
+    const std::string sub =
+        i18n::format(i18n::tr(StrId::CAT_DL_FILE_FMT), job.sourceName.c_str(), idx + 1, total);
+    drawStatusBoxScreen(dev, i18n::tr(StrId::CAT_TITLE), i18n::tr(StrId::CAT_INSTALLING),
+                        entry.title, sub, i18n::tr(StrId::HINT_STATUS_CANCEL));
 
     int rc = DSN_ERR_IO;
     std::string dest;
@@ -669,7 +671,7 @@ InstallOutcome installLooseFilesStory(const dsn_device_info& dev, const CatalogE
     if (job.plan.kind == eenk::PackageEntryKind::StoryBin) {
       if (!validateBinFile(dest)) {
         rollbackNewFiles();
-        outError = "Downloaded story binary is invalid.";
+        outError = i18n::tr(StrId::CAT_ERR_INVALID_BIN);
         return InstallOutcome::Error;
       }
       outBinPath = dest;
@@ -694,8 +696,9 @@ InstallOutcome installEenkPackageStory(const dsn_device_info& dev, const Catalog
   const std::string tmpPath = appDir() + "/catalog_tmp.eenk";
   dsn_fs_delete(tmpPath.c_str(), static_cast<int>(tmpPath.size()));
 
-  drawStatusBoxScreen(dev, "Story Catalog", "Installing", entry.title,
-                      "Downloading .eenk package...", "Cancel\n\n\n");
+  drawStatusBoxScreen(dev, i18n::tr(StrId::CAT_TITLE), i18n::tr(StrId::CAT_INSTALLING),
+                      entry.title, i18n::tr(StrId::CAT_DL_EENK),
+                      i18n::tr(StrId::HINT_STATUS_CANCEL));
 
   const int rc = fetchUrlToPath(entry.packageUrl, tmpPath);
   if (rc == DSN_ERR_CANCELLED) {
@@ -708,14 +711,14 @@ InstallOutcome installEenkPackageStory(const dsn_device_info& dev, const Catalog
     return InstallOutcome::Error;
   }
 
-  drawStatusBoxScreen(dev, "Story Catalog", "Installing", entry.title,
-                      "Unpacking .eenk archive...", "\n\n\n");
+  drawStatusBoxScreen(dev, i18n::tr(StrId::CAT_TITLE), i18n::tr(StrId::CAT_INSTALLING),
+                      entry.title, i18n::tr(StrId::CAT_UNPACKING_EENK), "\n\n\n");
 
   std::vector<uint8_t> zipBytes;
   const bool readOk = readWholeFile(tmpPath.c_str(), zipBytes, kMaxEenkArchiveBytes);
   dsn_fs_delete(tmpPath.c_str(), static_cast<int>(tmpPath.size()));
   if (!readOk || zipBytes.empty()) {
-    outError = "Could not read downloaded .eenk archive.";
+    outError = i18n::tr(StrId::CAT_ERR_READ_ARCHIVE);
     return InstallOutcome::Error;
   }
 
@@ -725,7 +728,7 @@ InstallOutcome installEenkPackageStory(const dsn_device_info& dev, const Catalog
                                           entry.slug.c_str(), unpacked, unpackErr);
   std::vector<uint8_t>().swap(zipBytes);  // Release archive RAM before writing files
   if (!unpackOk) {
-    outError = unpackErr.empty() ? "Failed to unpack .eenk archive." : unpackErr;
+    outError = unpackErr.empty() ? std::string(i18n::tr(StrId::CAT_ERR_UNPACK_FAILED)) : unpackErr;
     return InstallOutcome::Error;
   }
 
@@ -749,10 +752,10 @@ InstallOutcome installEenkPackageStory(const dsn_device_info& dev, const Catalog
 
   for (int idx = 0; idx < total; ++idx) {
     const auto& f = unpacked.files[static_cast<size_t>(idx)];
-    char sub[96];
-    std::snprintf(sub, sizeof(sub), "Saving %s (%d / %d)...",
-                  f.destFileName.c_str(), idx + 1, total);
-    drawStatusBoxScreen(dev, "Story Catalog", "Installing", unpacked.title, sub, "\n\n\n");
+    const std::string sub =
+        i18n::format(i18n::tr(StrId::CAT_SAVING_FILE_FMT), f.destFileName.c_str(), idx + 1, total);
+    drawStatusBoxScreen(dev, i18n::tr(StrId::CAT_TITLE), i18n::tr(StrId::CAT_INSTALLING),
+                        unpacked.title, sub, "\n\n\n");
 
     bool ok = false;
     std::string dest;
@@ -777,7 +780,7 @@ InstallOutcome installEenkPackageStory(const dsn_device_info& dev, const Catalog
 
     if (!ok) {
       rollbackNewFiles();
-      outError = "Could not write " + f.destFileName + " to SD card.";
+      outError = i18n::format(i18n::tr(StrId::CAT_ERR_WRITE_FILE_FMT), f.destFileName.c_str());
       return InstallOutcome::Error;
     }
     writtenPaths.push_back(dest);
@@ -818,7 +821,7 @@ void runStoryDetail(const dsn_device_info& dev, CatalogEntry& entry, CatalogResu
     for (auto& l : wrapped) descLines.push_back(std::move(l));
   }
   if (descLines.empty()) {
-    descLines.push_back("No description available.");
+    descLines.push_back(i18n::tr(StrId::CAT_NO_DESC));
   }
 
   const bool downloadable = (entry.installType == CatalogInstallType::Files ||
@@ -855,7 +858,7 @@ void runStoryDetail(const dsn_device_info& dev, CatalogEntry& entry, CatalogResu
   };
 
   auto draw = [&]() {
-    drawCatalogTopBar(dev, "Story Details", "");
+    drawCatalogTopBar(dev, i18n::tr(StrId::CAT_DETAIL_TITLE), "");
 
     bool showThumb = false;
     int textX = 0;
@@ -882,7 +885,8 @@ void runStoryDetail(const dsn_device_info& dev, CatalogEntry& entry, CatalogResu
 
     if (!entry.author.empty()) {
       y += 4;
-      drawTextClamped(textX, y, textW, smallH, "by " + entry.author,
+      drawTextClamped(textX, y, textW, smallH,
+                      i18n::format(i18n::tr(StrId::CAT_BY_AUTHOR_FMT), entry.author.c_str()),
                       DSN_FONT_SMALL, DSN_ALIGN_LEFT, 0);
       y += smallH;
     }
@@ -890,16 +894,14 @@ void runStoryDetail(const dsn_device_info& dev, CatalogEntry& entry, CatalogResu
     y += 8;
     std::string statusLine;
     if (entry.installed) {
-      statusLine = "Installed on SD card";
+      statusLine = i18n::tr(StrId::CAT_STATUS_INSTALLED_SD);
     } else if (entry.installType == CatalogInstallType::Files) {
-      char buf[48];
-      std::snprintf(buf, sizeof(buf), "Free download (%u files)",
-                    static_cast<unsigned>(entry.fileUrls.size()));
-      statusLine = buf;
+      statusLine = i18n::format(i18n::tr(StrId::CAT_STATUS_FREE_FILES_FMT),
+                                static_cast<unsigned>(entry.fileUrls.size()));
     } else if (entry.installType == CatalogInstallType::EenkPackage) {
-      statusLine = "Free download (.eenk package)";
+      statusLine = i18n::tr(StrId::CAT_STATUS_FREE_EENK);
     } else {
-      statusLine = "Convert on computer with eenky";
+      statusLine = i18n::tr(StrId::CAT_STATUS_CONVERT_EENKY);
     }
     drawTextClamped(textX, y, textW, smallH, statusLine,
                     DSN_FONT_SMALL, DSN_ALIGN_LEFT, DSN_TEXT_BOLD);
@@ -929,14 +931,16 @@ void runStoryDetail(const dsn_device_info& dev, CatalogEntry& entry, CatalogResu
 
     // Bottom CTA button or external-only info box
     if (downloadable) {
-      const char* label = entry.installed ? "Reinstall Story" : "Install Story";
+      const char* label = i18n::tr(entry.installed ? StrId::CAT_BTN_REINSTALL
+                                                   : StrId::CAT_BTN_INSTALL);
       neu::drawPrimaryButton(neu::kGutter, ctaY, ctaW, ctaH, label, kShadowOff);
-      const char* hints = entry.installed ? "Back\nReinstall\nUp\nDown" : "Back\nInstall\nUp\nDown";
+      const char* hints = i18n::tr(entry.installed ? StrId::HINT_CAT_DETAIL_REINSTALL
+                                                   : StrId::HINT_CAT_DETAIL_INSTALL);
       dsn_button_hints(hints, static_cast<int>(std::strlen(hints)));
     } else {
       neu::drawBox(neu::kGutter, ctaY, contentW, ctaH, 3, 0);
       auto infoLines = wrapLines(
-          "Convert locally with eenky on your computer, then upload the .eenk via File Manager.",
+          i18n::tr(StrId::CAT_EXTERNAL_INFO),
           contentW - 24, DSN_FONT_SMALL, 0, 3);
       int iy = ctaY + std::max(8, (ctaH - static_cast<int>(infoLines.size()) * (smallH + 2)) / 2);
       for (const auto& il : infoLines) {
@@ -944,8 +948,8 @@ void runStoryDetail(const dsn_device_info& dev, CatalogEntry& entry, CatalogResu
                         DSN_FONT_SMALL, DSN_ALIGN_CENTER, 0);
         iy += smallH + 2;
       }
-      static const char kHints[] = "Back\n\nUp\nDown";
-      dsn_button_hints(kHints, static_cast<int>(sizeof(kHints) - 1));
+      const char* hints = i18n::tr(StrId::HINT_CAT_DETAIL_EXTERNAL);
+      dsn_button_hints(hints, static_cast<int>(std::strlen(hints)));
     }
 
     dsn_refresh();
@@ -971,13 +975,16 @@ void runStoryDetail(const dsn_device_info& dev, CatalogEntry& entry, CatalogResu
       entry.installed = true;
       result.installedAny = true;
       if (!binPath.empty()) result.lastInstalledBinPath = binPath;
-      runNoticeScreen(dev, "Story Catalog", "Installed", entry.title,
-                      "Ready to play in your Library.", /*offerRetry=*/false);
+      runNoticeScreen(dev, i18n::tr(StrId::CAT_TITLE), i18n::tr(StrId::CAT_INSTALLED_HEADER),
+                      entry.title, i18n::tr(StrId::CAT_INSTALLED_DETAIL), /*offerRetry=*/false);
       draw();
       return;
     }
-    runNoticeScreen(dev, "Story Catalog", "Install Failed", entry.title,
-                    errMsg.empty() ? "Could not install story." : errMsg, /*offerRetry=*/false);
+    runNoticeScreen(dev, i18n::tr(StrId::CAT_TITLE), i18n::tr(StrId::CAT_INSTALL_FAIL_HEADER),
+                    entry.title,
+                    errMsg.empty() ? std::string(i18n::tr(StrId::CAT_INSTALL_FAIL_GENERIC))
+                                   : errMsg,
+                    /*offerRetry=*/false);
     draw();
   };
 
@@ -1039,28 +1046,32 @@ CatalogResult runStoryCatalog(const dsn_device_info& dev,
 
   // 1. Connect Wi-Fi and download catalog.json (with Retry on transient failure).
   for (;;) {
-    drawStatusBoxScreen(dev, "Story Catalog", "Wi-Fi", "Connecting to Wi-Fi...",
-                        "Using your saved CrossPoint Wi-Fi network.", "Back\n\n\n");
+    drawStatusBoxScreen(dev, i18n::tr(StrId::CAT_TITLE), i18n::tr(StrId::CAT_WIFI_HEADER),
+                        i18n::tr(StrId::CAT_WIFI_CONNECTING),
+                        i18n::tr(StrId::CAT_WIFI_CONNECTING_SUB),
+                        i18n::tr(StrId::HINT_STATUS_BACK));
     const int wrc = dsn_wifi_connect();
     if (wrc == DSN_ERR_UNAVAILABLE) {
-      runNoticeScreen(dev, "Story Catalog", "No Wi-Fi Saved",
-                      "No Wi-Fi network configured",
-                      "Connect to Wi-Fi in CrossPoint Settings first, or upload .eenk files via File Manager.",
+      runNoticeScreen(dev, i18n::tr(StrId::CAT_TITLE), i18n::tr(StrId::CAT_NO_WIFI_HEADER),
+                      i18n::tr(StrId::CAT_NO_WIFI_TITLE),
+                      i18n::tr(StrId::CAT_NO_WIFI_DETAIL),
                       /*offerRetry=*/false);
       return result;
     }
     if (wrc < 0) {
-      if (!runNoticeScreen(dev, "Story Catalog", "Wi-Fi Error",
-                           "Could not connect to Wi-Fi",
-                           "Check your router or Wi-Fi settings and try again.",
+      if (!runNoticeScreen(dev, i18n::tr(StrId::CAT_TITLE), i18n::tr(StrId::CAT_WIFI_ERR_HEADER),
+                           i18n::tr(StrId::CAT_WIFI_ERR_TITLE),
+                           i18n::tr(StrId::CAT_WIFI_ERR_DETAIL),
                            /*offerRetry=*/true)) {
         return result;
       }
       continue;
     }
 
-    drawStatusBoxScreen(dev, "Story Catalog", "Story Catalog", "Loading story catalog...",
-                        "Fetching official eenk stories...", "Back\n\n\n");
+    drawStatusBoxScreen(dev, i18n::tr(StrId::CAT_TITLE), i18n::tr(StrId::CAT_TITLE),
+                        i18n::tr(StrId::CAT_LOADING),
+                        i18n::tr(StrId::CAT_LOADING_SUB),
+                        i18n::tr(StrId::HINT_STATUS_BACK));
 
     std::vector<char> buf(kCatalogBufCap);
     int reqLen = dsn_request_get(buf.data(), static_cast<int>(buf.size()), kCatalogUrl);
@@ -1073,16 +1084,16 @@ CatalogResult runStoryCatalog(const dsn_device_info& dev,
     if (bodyLen <= 0 || httpStatus != 200 ||
         !parseCatalogJson(buf.data(), static_cast<size_t>(bodyLen), entries) ||
         entries.empty()) {
-      char detail[96];
+      std::string detail;
       if (bodyLen < 0) {
-        std::snprintf(detail, sizeof(detail), "Network request failed (error %d).", bodyLen);
+        detail = i18n::format(i18n::tr(StrId::CAT_ERR_NET_FMT), bodyLen);
       } else if (httpStatus != 200) {
-        std::snprintf(detail, sizeof(detail), "Server returned HTTP %d.", httpStatus);
+        detail = i18n::format(i18n::tr(StrId::CAT_ERR_HTTP_FMT), httpStatus);
       } else {
-        std::snprintf(detail, sizeof(detail), "Could not parse catalog response.");
+        detail = i18n::tr(StrId::CAT_ERR_PARSE);
       }
-      if (!runNoticeScreen(dev, "Story Catalog", "Catalog Error",
-                           "Could not load catalog", detail, /*offerRetry=*/true)) {
+      if (!runNoticeScreen(dev, i18n::tr(StrId::CAT_TITLE), i18n::tr(StrId::CAT_ERR_HEADER),
+                           i18n::tr(StrId::CAT_ERR_TITLE), detail, /*offerRetry=*/true)) {
         return result;
       }
       continue;
@@ -1115,13 +1126,15 @@ CatalogResult runStoryCatalog(const dsn_device_info& dev,
     const int totalPages = std::max(1, (count + perPage - 1) / perPage);
     const int curPage = pageOffset / perPage + 1;
 
-    char rightBuf[32];
+    std::string rightText;
     if (totalPages > 1) {
-      std::snprintf(rightBuf, sizeof(rightBuf), "%d / %d", curPage, totalPages);
+      rightText = i18n::format("%d / %d", curPage, totalPages);
     } else {
-      std::snprintf(rightBuf, sizeof(rightBuf), "%d %s", count, count == 1 ? "story" : "stories");
+      rightText = i18n::format(
+          i18n::tr(count == 1 ? StrId::LIB_COUNT_ONE_FMT : StrId::LIB_COUNT_MANY_FMT),
+          static_cast<unsigned>(count));
     }
-    drawCatalogTopBar(dev, "Story Catalog", rightBuf);
+    drawCatalogTopBar(dev, i18n::tr(StrId::CAT_TITLE), rightText);
 
     if (pageOffset > 0) {
       neu::drawUpTriangle(w / 2, 8 + barH + 5);
@@ -1180,7 +1193,7 @@ CatalogResult runStoryCatalog(const dsn_device_info& dev,
 
       ty += 6;
       if (e.installed) {
-        const std::string tag = "Installed";
+        const std::string tag = i18n::tr(StrId::CAT_BADGE_INSTALLED);
         const int tagW = std::min(inW, measureTextW(tag, DSN_FONT_SMALL, DSN_TEXT_BOLD) + 16);
         dsn_fill(textX, ty, tagW, badgeH, DSN_BLACK);
         drawTextClamped(textX + 8, ty, tagW - 16, badgeH, tag,
@@ -1188,14 +1201,12 @@ CatalogResult runStoryCatalog(const dsn_device_info& dev,
       } else {
         std::string status;
         if (e.installType == CatalogInstallType::Files) {
-          char buf[48];
-          std::snprintf(buf, sizeof(buf), "Install (%u files)",
-                        static_cast<unsigned>(e.fileUrls.size()));
-          status = buf;
+          status = i18n::format(i18n::tr(StrId::CAT_CARD_INSTALL_FILES_FMT),
+                                static_cast<unsigned>(e.fileUrls.size()));
         } else if (e.installType == CatalogInstallType::EenkPackage) {
-          status = "Install (.eenk)";
+          status = i18n::tr(StrId::CAT_CARD_INSTALL_EENK);
         } else {
-          status = "Convert with eenky";
+          status = i18n::tr(StrId::CAT_CARD_CONVERT_EENKY);
         }
         drawTextClamped(textX, ty, inW, badgeH, status, DSN_FONT_SMALL, DSN_ALIGN_LEFT, 0);
       }
@@ -1205,8 +1216,8 @@ CatalogResult runStoryCatalog(const dsn_device_info& dev,
       neu::drawDownTriangle(w / 2, bottomLimit + 8);
     }
 
-    static const char kHints[] = "Back\nDetails\nUp\nDown";
-    dsn_button_hints(kHints, static_cast<int>(sizeof(kHints) - 1));
+    const char* hints = i18n::tr(StrId::HINT_CAT_LIST);
+    dsn_button_hints(hints, static_cast<int>(std::strlen(hints)));
     dsn_refresh();
   };
 

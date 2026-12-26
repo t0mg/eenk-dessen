@@ -96,7 +96,7 @@ LDLIBS := -Wl,--start-group \
 
 # Sources
 APP_ASM_SRCS := src/runtime/crt0.S
-APP_CXX_SRCS := $(wildcard src/*.cpp) $(wildcard src/runtime/*.cpp)
+APP_CXX_SRCS := $(wildcard src/*.cpp) $(wildcard src/i18n/*.cpp) $(wildcard src/runtime/*.cpp)
 
 MINIZ_SRC     := $(FREEINK_SDK)/libs/book/FreeInkBook/src/vendor/miniz_impl.c
 EENKCORE_SRCS := $(wildcard $(EENK_DIR)/lib/EenkCore/src/eenk/*.cpp)

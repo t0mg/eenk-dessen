@@ -1,7 +1,9 @@
 #include "HelpModal.h"
 #include "EenkQr.h"
+#include "i18n/I18n.h"
 
 #include <algorithm>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -59,13 +61,9 @@ void runHelpModal(const dsn_device_info& dev, neu::ModalBounds& bounds) {
   const int baseW = std::min(static_cast<int>(dev.width) - neu::kGutter * 2 - neu::kModalShadow, 400);
   const int textW = std::max(baseW, bounds.minW) - neu::kModalBorder * 2 - 36;
 
-  const auto p1 = wrapSmallParagraph(
-      "eenk plays Ink interactive fiction stories on your e-reader.", textW);
-  const auto p2 = wrapSmallParagraph(
-      "Install stories from the built-in Story Catalog over Wi-Fi, or upload .eenk packages in CrossPoint's File Manager.",
-      textW);
-  const auto p3 = wrapSmallParagraph(
-      "Browse more stories or write your own with eenky:", textW);
+  const auto p1 = wrapSmallParagraph(i18n::tr(StrId::HELP_P1), textW);
+  const auto p2 = wrapSmallParagraph(i18n::tr(StrId::HELP_P2), textW);
+  const auto p3 = wrapSmallParagraph(i18n::tr(StrId::HELP_P3), textW);
 
   // 4x exact integer scaling of 29x29 Version 3-M QR -> 116x116 sharp modules
   // with clean white quiet zone around it.
@@ -79,7 +77,7 @@ void runHelpModal(const dsn_device_info& dev, neu::ModalBounds& bounds) {
   const int contentH = 8 + para1H + 8 + para2H + 8 + para3H + 8 + kQrQuiet + kQrDrawSize + kQrQuiet + smallH + 8;
 
   const neu::ModalRect modal =
-      neu::drawCenteredModalFrame(dev, baseW, contentH, bounds, "About & Help");
+      neu::drawCenteredModalFrame(dev, baseW, contentH, bounds, i18n::tr(StrId::HELP_TITLE));
 
   int y = modal.innerY + 8;
   const int padX = modal.innerX + 18;
@@ -110,8 +108,8 @@ void runHelpModal(const dsn_device_info& dev, neu::ModalBounds& bounds) {
   y += kQrDrawSize + kQrQuiet;
   drawSmallCentered(padX, y, padW, smallH, "https://t0mg.github.io/eenk/", DSN_TEXT_BOLD);
 
-  static const char kHints[] = "Back\nClose\n\n";
-  dsn_button_hints(kHints, static_cast<int>(sizeof(kHints) - 1));
+  const char* hints = i18n::tr(StrId::HINT_HELP);
+  dsn_button_hints(hints, static_cast<int>(std::strlen(hints)));
   dsn_refresh();
 
   for (;;) {

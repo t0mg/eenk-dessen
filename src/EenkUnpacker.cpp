@@ -1,4 +1,5 @@
 #include "EenkUnpacker.h"
+#include "i18n/I18n.h"
 
 #include <algorithm>
 #include <cstring>
@@ -196,7 +197,7 @@ bool unpackEenkArchive(const uint8_t* zipBytes, size_t zipLen, const char* fallb
               return kindRank(a.kind) < kindRank(b.kind);
             });
 
-  out.title = meta.title[0] ? std::string(meta.title) : std::string("Untitled Story");
+  out.title = meta.title[0] ? std::string(meta.title) : std::string(i18n::tr(StrId::UNTITLED_STORY));
   out.author = meta.author[0] ? std::string(meta.author) : std::string();
   out.folderName = eenk::folderNameFromTitle(out.title.c_str(),
                                              fallbackStem ? fallbackStem : binFile->sourceName.c_str());

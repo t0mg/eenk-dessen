@@ -57,6 +57,11 @@ This document covers the architecture, hardware requirements, build system, test
 - Progressively fetches JPEG cover thumbnails, converts them to 1-bit via `dsn_image_convert()`, and persists them in a 24-slot LRU cache (`dsn_cache_get` / `dsn_cache_put`).
 - Installs both loose-file catalog entries (`.bin`, `.media`, `.epdfont`) and `.eenk` ZIP archives (`STORE` + `DEFLATE` via `freeink-sdk`'s `miniz_impl.c`), using a 3-tier SD placement fallback (`/stories/<slug>/` → `/stories/<slug>.bin` → `<appDir>/<slug>.bin`) with collision-free save paths.
 
+### Localization (`src/i18n/`, `plugin.js`)
+
+- Queries CrossPoint's active language at startup via `dsn_locale()` (`"en"`, `"fr"`, with English fallback for unsupported locales or untranslated keys) using `constexpr`-validated string tables in `src/i18n/` (`StringIds.h`, `I18nTables.h`, `lang_en.cpp`, `lang_fr.cpp`), mirroring `eenk`'s runtime i18n architecture and reusing `utf8ToUpperInPlace()` from `deps/eenk/lib/Utf8`.
+- `plugin.js` automatically follows the browser/document locale (`document.documentElement.lang` / `navigator.language`, EN + FR).
+
 ### CrossPoint WebUI Story Manager (`eenk.crosspoint-plugin/plugin.js`)
 
 - Mounts inside CrossPoint's File Manager (`/files`) via `"mount": "files"`.
@@ -152,6 +157,7 @@ After UI changes, run `make screenshots` and check `git diff docs/screenshots/` 
 │   ├── TECHNICAL.md            # This technical & developer guide
 │   └── screenshots/            # Generated e-ink golden screenshots + WebUI capture
 ├── src/
+│   ├── i18n/                   # Runtime EN/FR UI string tables (dsn_locale(), constexpr checks)
 │   ├── runtime/                # app.ld, crt0.S, freestanding C++/_sbrk/newlib shims
 │   ├── AppSettings.cpp/.h      # Persistent settings.ini (Use story font, Default font)
 │   ├── CatalogJson.cpp/.h      # Freestanding RFC 8259 catalog.json parser + HTML cleaner

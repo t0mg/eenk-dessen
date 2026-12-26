@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+#include "i18n/I18n.h"
+
 extern "C" {
 #include "dessen.h"
 }
@@ -186,7 +188,7 @@ inline int drawBatteryWidget(int rightX, int barY, int barH, bool inverted = fal
   char label[24];
   int len = 0;
   if (charging) {
-    len = std::snprintf(label, sizeof(label), "CHRG %d%%", pct);
+    len = std::snprintf(label, sizeof(label), i18n::tr(StrId::BATTERY_CHARGING_FMT), pct);
   } else {
     len = std::snprintf(label, sizeof(label), "%d%%", pct);
   }
@@ -282,15 +284,8 @@ inline int roundUpEven(int v) {
   return (v & 1) ? (v + 1) : v;
 }
 
-inline std::string asciiUpper(const char* s) {
-  std::string out;
-  if (!s) return out;
-  while (*s) {
-    char c = *s++;
-    if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
-    out.push_back(c);
-  }
-  return out;
+inline std::string utf8Upper(const char* s) {
+  return i18n::toUpperCopy(s);
 }
 
 // Draw a centered neubrutalist modal frame with a solid black header band,
@@ -342,7 +337,7 @@ inline ModalRect drawCenteredModalFrame(const dsn_device_info& dev, int baseW, i
   // White back arrow inside the black header bar (dessen visible way out).
   drawBackArrow(r.x + 14, r.y, hdrH, DSN_WHITE, /*registerFullCorner=*/false);
 
-  const std::string upper = asciiUpper(title ? title : "");
+  const std::string upper = utf8Upper(title ? title : "");
   const int titleInset = (rightBadge && rightBadge[0]) ? 58 : 44;
   if (!upper.empty() && r.w > titleInset * 2) {
     dsn_text_box(r.x + titleInset, r.y, r.w - titleInset * 2, hdrH,

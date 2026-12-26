@@ -1459,8 +1459,154 @@
     } catch (_) {}
   }
 
+  /* ── WebUI localization (EN / FR, follows document/browser locale) ──── */
+
+  const I18N_STRINGS = {
+    en: {
+      heading: 'eenk Story Manager',
+      checkingStories: 'Checking /stories/…',
+      dismiss: 'Dismiss',
+      hide: 'Hide',
+      show: 'Show',
+      refresh: 'Refresh',
+      summaryInstalled: '{n} installed',
+      summarySaveOne: '{n} save',
+      summarySaveMany: '{n} saves',
+      summaryCatalog: '{n} in catalog',
+      tabInstalled: 'Installed ({n})',
+      tabCatalogLoading: 'Catalog (…)',
+      tabCatalog: 'Catalog ({n})',
+      tabAll: 'All ({n})',
+      catalogOfflineNote:
+        'Catalog offline ({err}). Drop local .eenk files above or tap Refresh when online.',
+      loadingStories: 'Loading stories…',
+      loadingCatalog: 'Loading official eenk catalog…',
+      emptyInstalled:
+        'No stories installed yet. Switch to Catalog or drop a .eenk file above.',
+      emptyCatalog: 'Catalog unavailable right now. Drop local .eenk files above.',
+      emptyAll: 'No stories found.',
+      pillInstalled: 'Installed',
+      pillSave: 'Save',
+      installing: 'Installing…',
+      install: 'Install',
+      reinstall: 'Reinstall',
+      loadingMeta: 'Loading story metadata and cover…',
+      storyWebsite: 'Story website ↗',
+      saveLabel: 'Save: {name}',
+      downloadSave: 'Download save',
+      confirmDelete: 'Confirm delete',
+      cancel: 'Cancel',
+      remove: 'Remove',
+      removingBanner: 'Removing {name}…',
+      removedBanner: 'Removed "{name}" from {dir}/',
+      removeFailed: 'Failed to remove {name}: {err}',
+      installedBanner: 'Installed "{title}" to {dir}/ ({n} files, {size})',
+      installFailed: 'Install failed for "{title}": {err}',
+      dropError: 'Drop .eenk story packages or .bin (+ .media / .epdfont) files.',
+      unpacking: 'Unpacking {name}…',
+      readingFiles: 'Reading selected story files…',
+      installedOne: 'Installed "{title}"',
+      installedMany: 'Installed {n} stories: {list}',
+      installedPartial: 'Installed {ok}, failed {fail} — {list}',
+      uploadStrong: 'Upload .eenk',
+      uploadHint: ' — drop packages or .bin + sidecars here, or click to browse',
+      networkError: 'network error',
+    },
+    fr: {
+      heading: 'Gestionnaire d\'histoires eenk',
+      checkingStories: 'Analyse de /stories/…',
+      dismiss: 'Fermer',
+      hide: 'Masquer',
+      show: 'Afficher',
+      refresh: 'Actualiser',
+      summaryInstalled: '{n} installée(s)',
+      summarySaveOne: '{n} sauvegarde',
+      summarySaveMany: '{n} sauvegardes',
+      summaryCatalog: '{n} au catalogue',
+      tabInstalled: 'Installées ({n})',
+      tabCatalogLoading: 'Catalogue (…)',
+      tabCatalog: 'Catalogue ({n})',
+      tabAll: 'Toutes ({n})',
+      catalogOfflineNote:
+        'Catalogue hors ligne ({err}). Déposez des fichiers .eenk ci-dessus ou cliquez sur Actualiser en ligne.',
+      loadingStories: 'Chargement des histoires…',
+      loadingCatalog: 'Chargement du catalogue officiel eenk…',
+      emptyInstalled:
+        'Aucune histoire installée. Ouvrez Catalogue ou déposez un fichier .eenk ci-dessus.',
+      emptyCatalog: 'Catalogue indisponible pour le moment. Déposez des fichiers .eenk ci-dessus.',
+      emptyAll: 'Aucune histoire trouvée.',
+      pillInstalled: 'Installée',
+      pillSave: 'Sauvegarde',
+      installing: 'Installation…',
+      install: 'Installer',
+      reinstall: 'Réinstaller',
+      loadingMeta: 'Chargement des métadonnées et de la couverture…',
+      storyWebsite: 'Site de l\'histoire ↗',
+      saveLabel: 'Sauvegarde : {name}',
+      downloadSave: 'Télécharger la sauvegarde',
+      confirmDelete: 'Confirmer la suppression',
+      cancel: 'Annuler',
+      remove: 'Supprimer',
+      removingBanner: 'Suppression de {name}…',
+      removedBanner: '« {name} » supprimée de {dir}/',
+      removeFailed: 'Échec de la suppression de {name} : {err}',
+      installedBanner: '« {title} » installée dans {dir}/ ({n} fichiers, {size})',
+      installFailed: 'Échec de l\'installation de « {title} » : {err}',
+      dropError: 'Déposez des paquets .eenk ou des fichiers .bin (+ .media / .epdfont).',
+      unpacking: 'Extraction de {name}…',
+      readingFiles: 'Lecture des fichiers sélectionnés…',
+      installedOne: '« {title} » installée',
+      installedMany: '{n} histoires installées : {list}',
+      installedPartial: '{ok} installée(s), {fail} échec(s) — {list}',
+      uploadStrong: 'Envoyer un .eenk',
+      uploadHint: ' — déposez des paquets ou .bin + fichiers associés, ou cliquez pour parcourir',
+      networkError: 'erreur réseau',
+    },
+  };
+
+  function detectWebLocale(explicitLocale) {
+    const candidates = [];
+    if (typeof explicitLocale === 'string' && explicitLocale.trim()) {
+      candidates.push(explicitLocale);
+    } else {
+      try {
+        if (typeof document !== 'undefined' && document.documentElement && document.documentElement.lang) {
+          candidates.push(document.documentElement.lang);
+        }
+      } catch (_) {}
+      try {
+        if (typeof navigator !== 'undefined') {
+          if (navigator.language) candidates.push(navigator.language);
+          if (Array.isArray(navigator.languages)) {
+            for (let i = 0; i < navigator.languages.length; i++) candidates.push(navigator.languages[i]);
+          }
+        }
+      } catch (_) {}
+    }
+    for (let i = 0; i < candidates.length; i++) {
+      const code = String(candidates[i] || '').trim().toLowerCase();
+      if (code === 'fr' || code.startsWith('fr-') || code.startsWith('fr_')) return 'fr';
+      if (code === 'en' || code.startsWith('en-') || code.startsWith('en_')) return 'en';
+    }
+    return 'en';
+  }
+
+  function translate(locale, key, vars) {
+    const dict = I18N_STRINGS[locale] || I18N_STRINGS.en;
+    let out = Object.prototype.hasOwnProperty.call(dict, key) ? dict[key] : I18N_STRINGS.en[key];
+    if (typeof out !== 'string') return key;
+    if (vars) {
+      out = out.replace(/\{([a-zA-Z0-9_]+)\}/g, (m, k) =>
+        Object.prototype.hasOwnProperty.call(vars, k) ? String(vars[k]) : m
+      );
+    }
+    return out;
+  }
+
   function mountPlugin(container, api) {
     injectStyles();
+    const locale = detectWebLocale(api && api.locale);
+    const t = (key, vars) => translate(locale, key, vars);
 
     const state = {
       collapsed: false,
@@ -1507,12 +1653,12 @@
       style: 'display:none',
     });
 
-    const summaryEl = el('p', { className: 'eenk-sub', text: 'Checking /stories/…' });
+    const summaryEl = el('p', { className: 'eenk-sub', text: t('checkingStories') });
     const bannerMsgEl = el('span', {});
     const bannerCloseBtn = el('button', {
       type: 'button',
       className: 'eenk-btn-close eenk-banner-close',
-      'aria-label': 'Dismiss',
+      'aria-label': t('dismiss'),
       text: '×',
       onClick: () => clearBanner(),
     });
@@ -1530,18 +1676,18 @@
     const collapseBtn = el('button', {
       type: 'button',
       className: 'eenk-btn',
-      text: 'Hide',
+      text: t('hide'),
       onClick: () => {
         state.collapsed = !state.collapsed;
         bodyEl.classList.toggle('collapsed', state.collapsed);
-        collapseBtn.textContent = state.collapsed ? 'Show' : 'Hide';
+        collapseBtn.textContent = state.collapsed ? t('show') : t('hide');
       },
     });
 
     const refreshBtn = el('button', {
       type: 'button',
       className: 'eenk-btn',
-      text: 'Refresh',
+      text: t('refresh'),
       onClick: () => {
         refreshInstalled();
         loadCatalog(true);
@@ -1697,37 +1843,41 @@
       const saveCount = merged.filter((s) => s.saveFile).length;
 
       if (state.installedLoaded) {
-        const parts = [installedCount + ' installed'];
-        if (saveCount > 0) parts.push(saveCount + (saveCount === 1 ? ' save' : ' saves'));
-        if (state.catalogState === 'ready') parts.push(catalogCount + ' in catalog');
+        const parts = [t('summaryInstalled', { n: installedCount })];
+        if (saveCount > 0) {
+          parts.push(t(saveCount === 1 ? 'summarySaveOne' : 'summarySaveMany', { n: saveCount }));
+        }
+        if (state.catalogState === 'ready') {
+          parts.push(t('summaryCatalog', { n: catalogCount }));
+        }
         summaryEl.textContent = parts.join(' · ');
       } else {
-        summaryEl.textContent = 'Checking /stories/…';
+        summaryEl.textContent = t('checkingStories');
       }
 
       // Filter tabs
       tabsEl.replaceChildren();
       const tabDefs = [
-        { key: 'installed', label: 'Installed (' + installedCount + ')' },
+        { key: 'installed', label: t('tabInstalled', { n: installedCount }) },
         {
           key: 'catalog',
           label:
             state.catalogState === 'loading'
-              ? 'Catalog (…)'
-              : 'Catalog (' + catalogCount + ')',
+              ? t('tabCatalogLoading')
+              : t('tabCatalog', { n: catalogCount }),
         },
-        { key: 'all', label: 'All (' + merged.length + ')' },
+        { key: 'all', label: t('tabAll', { n: merged.length }) },
       ];
       for (let i = 0; i < tabDefs.length; i++) {
-        const t = tabDefs[i];
+        const tab = tabDefs[i];
         const btn = el('button', {
           type: 'button',
           role: 'tab',
-          'aria-selected': state.filter === t.key ? 'true' : 'false',
-          className: 'eenk-tab' + (state.filter === t.key ? ' active' : ''),
-          text: t.label,
+          'aria-selected': state.filter === tab.key ? 'true' : 'false',
+          className: 'eenk-tab' + (state.filter === tab.key ? ' active' : ''),
+          text: tab.label,
           onClick: () => {
-            state.filter = t.key;
+            state.filter = tab.key;
             state.userPickedFilter = true;
             renderAll();
           },
@@ -1738,8 +1888,7 @@
       // Catalog status note (only when relevant)
       if (state.catalogState === 'error' && (state.filter === 'catalog' || state.filter === 'all')) {
         catalogNoteEl.style.display = '';
-        catalogNoteEl.textContent =
-          'Catalog offline (' + state.catalogError + '). Drop local .eenk files above or tap Refresh when online.';
+        catalogNoteEl.textContent = t('catalogOfflineNote', { err: state.catalogError });
       } else {
         catalogNoteEl.style.display = 'none';
       }
@@ -1748,22 +1897,22 @@
       listWrapEl.replaceChildren();
 
       if (!state.installedLoaded && state.filter === 'installed') {
-        listWrapEl.appendChild(el('div', { className: 'eenk-empty', text: 'Loading stories…' }));
+        listWrapEl.appendChild(el('div', { className: 'eenk-empty', text: t('loadingStories') }));
         return;
       }
 
       if (state.filter === 'catalog' && state.catalogState === 'loading') {
-        listWrapEl.appendChild(el('div', { className: 'eenk-empty', text: 'Loading official eenk catalog…' }));
+        listWrapEl.appendChild(el('div', { className: 'eenk-empty', text: t('loadingCatalog') }));
         return;
       }
 
       if (visible.length === 0) {
         const emptyText =
           state.filter === 'installed'
-            ? 'No stories installed yet. Switch to Catalog or drop a .eenk file above.'
+            ? t('emptyInstalled')
             : state.filter === 'catalog'
-            ? 'Catalog unavailable right now. Drop local .eenk files above.'
-            : 'No stories found.';
+            ? t('emptyCatalog')
+            : t('emptyAll');
         listWrapEl.appendChild(el('div', { className: 'eenk-empty', text: emptyText }));
         return;
       }
@@ -1782,10 +1931,10 @@
           metaBits.push(el('span', { className: 'eenk-meta-text', text: inst.path + (inst.isDirectory ? '/' : '') }));
         }
         if (story.isInstalled && state.filter !== 'installed') {
-          metaBits.push(el('span', { className: 'eenk-pill eenk-pill-inst', text: 'Installed' }));
+          metaBits.push(el('span', { className: 'eenk-pill eenk-pill-inst', text: t('pillInstalled') }));
         }
         if (story.saveFile) {
-          metaBits.push(el('span', { className: 'eenk-pill eenk-pill-save', text: 'Save' }));
+          metaBits.push(el('span', { className: 'eenk-pill eenk-pill-save', text: t('pillSave') }));
         }
 
         const rightControls = [];
@@ -1795,7 +1944,7 @@
             const installBtn = el('button', {
               type: 'button',
               className: 'eenk-btn eenk-btn-primary',
-              text: isInstalling ? 'Installing…' : 'Install',
+              text: isInstalling ? t('installing') : t('install'),
               onClick: (e) => {
                 e.stopPropagation();
                 handleCatalogInstall(cat);
@@ -1857,7 +2006,7 @@
               )
             );
           } else if (isProbing) {
-            drawerParts.push(el('div', { className: 'eenk-note', text: 'Loading story metadata and cover…' }));
+            drawerParts.push(el('div', { className: 'eenk-note', text: t('loadingMeta') }));
           }
 
           const infoLinks = [];
@@ -1877,7 +2026,7 @@
                 href: story.website,
                 target: '_blank',
                 rel: 'noopener noreferrer',
-                text: 'Story website ↗',
+                text: t('storyWebsite'),
               })
             );
           }
@@ -1885,8 +2034,7 @@
             infoLinks.push(
               el('span', {
                 text:
-                  'Save: ' +
-                  story.saveFile.name +
+                  t('saveLabel', { name: story.saveFile.name }) +
                   (story.saveFile.size ? ' (' + formatSize(story.saveFile.size) + ')' : ''),
               })
             );
@@ -1903,7 +2051,7 @@
                 href: api.pluginFile(story.saveFile.name),
                 download: story.saveFile.name,
                 text:
-                  'Download save' +
+                  t('downloadSave') +
                   (story.saveFile.size ? ' (' + formatSize(story.saveFile.size) + ')' : ''),
               })
             );
@@ -1916,10 +2064,10 @@
                 type: 'button',
                 className: story.isInstalled ? 'eenk-btn' : 'eenk-btn eenk-btn-primary',
                 text: isInstalling
-                  ? 'Installing…'
+                  ? t('installing')
                   : story.isInstalled
-                  ? 'Reinstall'
-                  : 'Install',
+                  ? t('reinstall')
+                  : t('install'),
                 onClick: () => handleCatalogInstall(cat),
               });
               btn.disabled = state.busy;
@@ -1943,14 +2091,14 @@
               const confirmBtn = el('button', {
                 type: 'button',
                 className: 'eenk-btn eenk-btn-danger',
-                text: 'Confirm delete',
+                text: t('confirmDelete'),
                 onClick: () => handleDelete(inst.path, inst.isDirectory, story.title),
               });
               confirmBtn.disabled = state.busy;
               const cancelBtn = el('button', {
                 type: 'button',
                 className: 'eenk-btn',
-                text: 'Cancel',
+                text: t('cancel'),
                 onClick: () => {
                   state.confirmDeletePath = null;
                   renderList();
@@ -1962,7 +2110,7 @@
               const rmBtn = el('button', {
                 type: 'button',
                 className: 'eenk-btn eenk-btn-danger',
-                text: 'Remove',
+                text: t('remove'),
                 onClick: () => {
                   state.confirmDeletePath = inst.path;
                   renderList();
@@ -2048,7 +2196,7 @@
       } catch (err) {
         state.catalog = [];
         state.catalogState = 'error';
-        state.catalogError = (err && err.message) || 'network error';
+        state.catalogError = (err && err.message) || t('networkError');
       }
       renderList();
     }
@@ -2058,14 +2206,14 @@
       state.busy = true;
       state.confirmDeletePath = null;
       renderAll();
-      showBanner('info', 'Removing ' + displayName + '…');
+      showBanner('info', t('removingBanner', { name: displayName }));
       try {
         await deletePathRecursive(fullPath, isDirectory);
         clearLocalMeta(fullPath.split('/').pop() || '');
-        showBanner('ok', 'Removed "' + displayName + '" from ' + STORIES_DIR + '/');
+        showBanner('ok', t('removedBanner', { name: displayName, dir: STORIES_DIR }));
         await refreshInstalled();
       } catch (err) {
-        showBanner('err', 'Failed to remove ' + displayName + ': ' + err.message);
+        showBanner('err', t('removeFailed', { name: displayName, err: err.message }));
       } finally {
         state.busy = false;
         renderAll();
@@ -2093,19 +2241,16 @@
         }
         showBanner(
           'ok',
-          'Installed "' +
-            res.title +
-            '" to ' +
-            res.destDir +
-            '/ (' +
-            res.fileCount +
-            ' files, ' +
-            formatSize(res.totalBytes) +
-            ')'
+          t('installedBanner', {
+            title: res.title,
+            dir: res.destDir,
+            n: res.fileCount,
+            size: formatSize(res.totalBytes),
+          })
         );
         await refreshInstalled();
       } catch (err) {
-        showBanner('err', 'Install failed for "' + entry.title + '": ' + err.message);
+        showBanner('err', t('installFailed', { title: entry.title, err: err.message }));
       } finally {
         state.busy = false;
         state.installingSlug = null;
@@ -2121,7 +2266,7 @@
       const looseFiles = files.filter((f) => /\.(bin|media|epdfont)$/i.test(f.name));
 
       if (archiveFiles.length === 0 && looseFiles.length === 0) {
-        showBanner('err', 'Drop .eenk story packages or .bin (+ .media / .epdfont) files.');
+        showBanner('err', t('dropError'));
         return;
       }
 
@@ -2139,7 +2284,7 @@
           const file = archiveFiles[i];
           const prefix = totalJobs > 1 ? '[' + jobIdx + '/' + totalJobs + '] ' : '';
           try {
-            showBanner('info', prefix + 'Unpacking ' + file.name + '…', 5);
+            showBanner('info', prefix + t('unpacking', { name: file.name }), 5);
             const buf = await file.arrayBuffer();
             const pkg = await prepareStoryPackage(buf, file.name);
             const res = await installPreparedStory(pkg, {
@@ -2163,7 +2308,7 @@
           jobIdx++;
           const prefix = totalJobs > 1 ? '[' + jobIdx + '/' + totalJobs + '] ' : '';
           try {
-            showBanner('info', prefix + 'Reading selected story files…', 5);
+            showBanner('info', prefix + t('readingFiles'), 5);
             const loaded = [];
             for (let i = 0; i < looseFiles.length; i++) {
               const f = looseFiles[i];
@@ -2197,13 +2342,17 @@
           showBanner(
             'ok',
             succeeded.length === 1
-              ? 'Installed "' + succeeded[0] + '"'
-              : 'Installed ' + succeeded.length + ' stories: ' + succeeded.join(', ')
+              ? t('installedOne', { title: succeeded[0] })
+              : t('installedMany', { n: succeeded.length, list: succeeded.join(', ') })
           );
         } else if (succeeded.length > 0) {
           showBanner(
             'err',
-            'Installed ' + succeeded.length + ', failed ' + failed.length + ' — ' + failed.join(' · ')
+            t('installedPartial', {
+              ok: succeeded.length,
+              fail: failed.length,
+              list: failed.join(' · '),
+            })
           );
         } else {
           showBanner('err', failed.join(' · '));
@@ -2246,8 +2395,8 @@
       [
         el('span', { text: '⬇' }),
         el('span', {}, [
-          el('strong', { text: 'Upload .eenk' }),
-          document.createTextNode(' — drop packages or .bin + sidecars here, or click to browse'),
+          el('strong', { text: t('uploadStrong') }),
+          document.createTextNode(t('uploadHint')),
         ]),
       ]
     );
@@ -2271,7 +2420,7 @@
     container.replaceChildren(
       el('div', { className: 'eenk-head' }, [
         el('div', { className: 'eenk-head-left' }, [
-          el('h2', { text: 'eenk Story Manager' }),
+          el('h2', { text: t('heading') }),
           summaryEl,
         ]),
         el('div', { className: 'eenk-head-actions' }, [refreshBtn, collapseBtn]),
@@ -2323,6 +2472,9 @@
     probeInstalledStoryOnSd,
     installPreparedStory,
     installCatalogEntry,
+    I18N_STRINGS,
+    detectWebLocale,
+    translate,
     mountPlugin,
   };
 

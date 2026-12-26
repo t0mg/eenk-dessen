@@ -1,0 +1,154 @@
+// eenk-dessen — UI string identifiers
+//
+// Single source of truth for every translatable UI string in the dessen app.
+// Mirrors eenk's src/i18n/StringIds.h design: every language table maps a
+// subset of these ids to UTF-8 text, and missing entries fall back to English.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace eenk_dsn {
+
+// clang-format off
+#define EENK_DSN_I18N_KEYS(X) \
+  /* Common buttons, battery, and button hints */ \
+  X(BATTERY_CHARGING_FMT) \
+  X(BTN_BACK) \
+  X(BTN_CANCEL) \
+  X(BTN_CONFIRM) \
+  X(BTN_OK) \
+  X(BTN_RETRY) \
+  X(BTN_REWIND) \
+  X(BTN_RESTART) \
+  X(HINT_HELP) \
+  X(HINT_SETTINGS) \
+  X(HINT_LIB_EMPTY) \
+  X(HINT_LIB) \
+  X(HINT_MENU) \
+  X(HINT_STORY_MENU) \
+  X(HINT_PLAYER_MORE) \
+  X(HINT_PLAYER_CHOOSE) \
+  X(HINT_PLAYER_END) \
+  X(HINT_CONFIRM) \
+  X(HINT_CHAPTERS) \
+  X(HINT_STATUS_BACK) \
+  X(HINT_STATUS_CANCEL) \
+  X(HINT_NOTICE_RETRY) \
+  X(HINT_NOTICE_OK) \
+  X(HINT_CAT_LIST) \
+  X(HINT_CAT_DETAIL_INSTALL) \
+  X(HINT_CAT_DETAIL_REINSTALL) \
+  X(HINT_CAT_DETAIL_EXTERNAL) \
+  /* Story Library */ \
+  X(LIB_COUNT_ONE_FMT) \
+  X(LIB_COUNT_MANY_FMT) \
+  X(LIB_EMPTY_TITLE) \
+  X(LIB_EMPTY_HELP) \
+  X(LIB_EMPTY_CTA) \
+  X(LIB_IN_PROGRESS) \
+  X(LIB_MENU_TITLE) \
+  X(LIB_MENU_CATALOG) \
+  X(LIB_MENU_SETTINGS) \
+  X(LIB_MENU_ABOUT_HELP) \
+  X(STORY_FALLBACK_NAME) \
+  /* Settings modal */ \
+  X(SET_TITLE) \
+  X(SET_USE_STORY_FONT) \
+  X(SET_DEFAULT_FONT) \
+  X(SET_YES) \
+  X(SET_NO) \
+  X(SET_FONT_SANS) \
+  X(SET_FONT_SERIF) \
+  X(SET_LOADING_FONT) \
+  /* About & Help modal */ \
+  X(HELP_TITLE) \
+  X(HELP_P1) \
+  X(HELP_P2) \
+  X(HELP_P3) \
+  /* Story player & modals */ \
+  X(STORY_RESUMING_SHORT) \
+  X(STORY_LOADING_SHORT) \
+  X(STORY_RESUMING) \
+  X(STORY_LOADING) \
+  X(STORY_ERR_READ) \
+  X(STORY_ERR_INVALID) \
+  X(STORY_ERR_RUNTIME) \
+  X(STORY_ERR_OPEN) \
+  X(STORY_THE_END) \
+  X(STORY_MENU_TITLE) \
+  X(STORY_MENU_RESUME) \
+  X(STORY_MENU_REWIND_LAST) \
+  X(STORY_MENU_REWIND_TO) \
+  X(STORY_MENU_RESTART) \
+  X(STORY_MENU_SETTINGS) \
+  X(STORY_MENU_BACK_TO_LIB) \
+  X(CONFIRM_REWIND_TITLE) \
+  X(CONFIRM_REWIND_LAST_MSG) \
+  X(CONFIRM_REWIND_TO_FMT) \
+  X(CONFIRM_RESTART_TITLE) \
+  X(CONFIRM_RESTART_MSG) \
+  /* Built-in Story Catalog */ \
+  X(CAT_TITLE) \
+  X(CAT_DETAIL_TITLE) \
+  X(CAT_WIFI_HEADER) \
+  X(CAT_WIFI_CONNECTING) \
+  X(CAT_WIFI_CONNECTING_SUB) \
+  X(CAT_NO_WIFI_HEADER) \
+  X(CAT_NO_WIFI_TITLE) \
+  X(CAT_NO_WIFI_DETAIL) \
+  X(CAT_WIFI_ERR_HEADER) \
+  X(CAT_WIFI_ERR_TITLE) \
+  X(CAT_WIFI_ERR_DETAIL) \
+  X(CAT_LOADING) \
+  X(CAT_LOADING_SUB) \
+  X(CAT_ERR_HEADER) \
+  X(CAT_ERR_TITLE) \
+  X(CAT_ERR_NET_FMT) \
+  X(CAT_ERR_HTTP_FMT) \
+  X(CAT_ERR_PARSE) \
+  X(CAT_NO_DESC) \
+  X(CAT_BY_AUTHOR_FMT) \
+  X(CAT_BADGE_INSTALLED) \
+  X(CAT_STATUS_INSTALLED_SD) \
+  X(CAT_STATUS_FREE_FILES_FMT) \
+  X(CAT_STATUS_FREE_EENK) \
+  X(CAT_STATUS_CONVERT_EENKY) \
+  X(CAT_CARD_INSTALL_FILES_FMT) \
+  X(CAT_CARD_INSTALL_EENK) \
+  X(CAT_CARD_CONVERT_EENKY) \
+  X(CAT_BTN_INSTALL) \
+  X(CAT_BTN_REINSTALL) \
+  X(CAT_EXTERNAL_INFO) \
+  X(CAT_INSTALLING) \
+  X(CAT_DL_FILE_FMT) \
+  X(CAT_DL_EENK) \
+  X(CAT_UNPACKING_EENK) \
+  X(CAT_SAVING_FILE_FMT) \
+  X(CAT_INSTALLED_HEADER) \
+  X(CAT_INSTALLED_DETAIL) \
+  X(CAT_INSTALL_FAIL_HEADER) \
+  X(CAT_INSTALL_FAIL_GENERIC) \
+  X(CAT_ERR_DENIED) \
+  X(CAT_ERR_TOO_BIG) \
+  X(CAT_ERR_UNAVAILABLE) \
+  X(CAT_ERR_INVALID_URL) \
+  X(CAT_ERR_DL_FAILED) \
+  X(CAT_ERR_MISSING_BIN) \
+  X(CAT_ERR_INVALID_BIN) \
+  X(CAT_ERR_READ_ARCHIVE) \
+  X(CAT_ERR_UNPACK_FAILED) \
+  X(CAT_ERR_WRITE_FILE_FMT) \
+  X(UNTITLED_STORY)
+// clang-format on
+
+enum class StrId : uint16_t {
+#define EENK_DSN_I18N_ENUM(k) k,
+  EENK_DSN_I18N_KEYS(EENK_DSN_I18N_ENUM)
+#undef EENK_DSN_I18N_ENUM
+  COUNT
+};
+
+constexpr size_t kStrIdCount = static_cast<size_t>(StrId::COUNT);
+
+}  // namespace eenk_dsn

@@ -8,6 +8,7 @@
 #include "PerfLog.h"
 #include "StoryLibrary.h"
 #include "StoryPlayer.h"
+#include "i18n/I18n.h"
 
 extern "C" {
 #include "dessen.h"
@@ -22,6 +23,8 @@ int main(void) {
     dev.width = static_cast<uint16_t>(dsn_screen_width());
     dev.height = static_cast<uint16_t>(dsn_screen_height());
   }
+
+  eenk_dsn::i18n::initFromHostLocale();
 
   eenk_dsn::PerfLog::init();
   eenk_dsn::PerfLog::logf("DEVICE %ux%u touch=%u btns=%u psram=%u hintH=%u",

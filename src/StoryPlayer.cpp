@@ -2,6 +2,7 @@
 #include "DessenFs.h"
 #include "PerfLog.h"
 #include "SettingsModal.h"
+#include "i18n/I18n.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -51,7 +52,7 @@ std::string probeStoryTitle(const std::string& binPath) {
   std::string base = (slash == std::string::npos) ? binPath : binPath.substr(slash + 1);
   size_t dot = base.find_last_of('.');
   if (dot != std::string::npos) base.resize(dot);
-  return base.empty() ? std::string("Story") : base;
+  return base.empty() ? std::string(i18n::tr(StrId::STORY_FALLBACK_NAME)) : base;
 }
 
 size_t countHistoryChars(const std::deque<eenk::Paragraph>& hist) {
@@ -312,7 +313,7 @@ void StoryPlayer::showLoadingScreen(const dsn_device_info& dev, const std::strin
   // showcase it during story loading with a discrete white-on-black status tab.
   _media.loadForStory(storyBinPath.c_str());
   if (_media.drawCover(w, h)) {
-    const char* label = isResume ? "Resuming..." : "Loading...";
+    const char* label = i18n::tr(isResume ? StrId::STORY_RESUMING_SHORT : StrId::STORY_LOADING_SHORT);
     const int labelLen = static_cast<int>(std::strlen(label));
     const int textW = measureNativeWidth(label, labelLen, DSN_FONT_SMALL, DSN_TEXT_BOLD);
     const int badgeW = std::min(w - 24, std::max(110, textW + 36));
@@ -346,7 +347,7 @@ void StoryPlayer::showLoadingScreen(const dsn_device_info& dev, const std::strin
   drawTextClamped(cardX + 16, cardY, cardW - 32, hdrH, title,
                   DSN_FONT_BODY, DSN_ALIGN_CENTER, DSN_TEXT_BOLD | DSN_TEXT_INVERTED);
   drawTextClamped(cardX + 16, cardY + hdrH, cardW - 32, botH,
-                  isResume ? "Resuming story..." : "Loading story...",
+                  i18n::tr(isResume ? StrId::STORY_RESUMING : StrId::STORY_LOADING),
                   DSN_FONT_SMALL, DSN_ALIGN_CENTER, 0);
   dsn_refresh();
 }
@@ -370,7 +371,7 @@ bool StoryPlayer::loadStory(const std::string& storyBinPath) {
   const uint32_t tRead0 = PerfLog::nowSec();
   const PerfCounters cRead0 = PerfLog::snapshot();
   if (!readWholeFile(storyBinPath.c_str(), _storyBytes, 3u * 1024 * 1024)) {
-    _errorMsg = "Could not read story file.";
+    _errorMsg = i18n::tr(StrId::STORY_ERR_READ);
     PerfLog::logf("LOAD_READ FAIL path=%s", storyBinPath.c_str());
     PerfLog::flush();
     return false;
@@ -380,7 +381,7 @@ bool StoryPlayer::loadStory(const std::string& storyBinPath) {
 
   const uint32_t tInk0 = PerfLog::nowSec();
   if (!_runner.loadFromBuffer(_storyBytes.data(), _storyBytes.size(), _meta, dsn_random())) {
-    _errorMsg = "Invalid or incompatible Ink story.";
+    _errorMsg = i18n::tr(StrId::STORY_ERR_INVALID);
     PerfLog::logf("LOAD_INK FAIL bytes=%u", static_cast<unsigned>(_storyBytes.size()));
     PerfLog::flush();
     return false;
@@ -573,7 +574,8 @@ size_t StoryPlayer::applyTurn(bool markPreviousOld, const std::string* skipCheck
   const uint32_t dt = PerfLog::nowSec() - t0;
 
   if (turn.runtimeError) {
-    _errorMsg = turn.errorMessage.empty() ? "Story runtime error" : turn.errorMessage;
+    _errorMsg = turn.errorMessage.empty() ? std::string(i18n::tr(StrId::STORY_ERR_RUNTIME))
+                                          : turn.errorMessage;
   }
 
   const size_t newParas = turn.paragraphs.size();
@@ -1169,7 +1171,7 @@ void StoryPlayer::draw(const dsn_device_info& dev) {
     if (_storyEnded && _choices.empty()) {
       const int endY = vpTop + _totalNarrativeH + 16 - _scrollY;
       if (endY + bodyH > vpTop && endY < vpBot) {
-        drawTextClamped(kMarginX, endY, contentW, bodyH, "-- The End --",
+        drawTextClamped(kMarginX, endY, contentW, bodyH, i18n::tr(StrId::STORY_THE_END),
                         DSN_FONT_BODY, DSN_ALIGN_CENTER, DSN_TEXT_BOLD);
       }
       const int endBtnH = std::max(52, bodyH + 22);
@@ -1180,7 +1182,8 @@ void StoryPlayer::draw(const dsn_device_info& dev) {
         dsn_fill(barX, btnY, barW, endBtnH, DSN_BLACK);
         neu::drawRightTriangle(kMarginX + 4, btnY + endBtnH / 2, DSN_WHITE);
         drawTextClamped(kMarginX + kChoiceIndicatorW, btnY, contentW - kChoiceIndicatorW, endBtnH,
-                        "Story Menu", DSN_FONT_BODY, DSN_ALIGN_LEFT, DSN_TEXT_BOLD | DSN_TEXT_INVERTED);
+                        i18n::tr(StrId::STORY_MENU_TITLE), DSN_FONT_BODY, DSN_ALIGN_LEFT,
+                        DSN_TEXT_BOLD | DSN_TEXT_INVERTED);
         const int hitTop = std::max(vpTop, btnY);
         const int hitBot = std::min(vpBot, btnY + endBtnH);
         if (hitBot > hitTop) {
@@ -1200,16 +1203,15 @@ void StoryPlayer::draw(const dsn_device_info& dev) {
     neu::drawDownTriangle(w / 2, vpBot + 9);
   }
 
+  const char* hints = nullptr;
   if (!_choicesRevealed || !isAnyChoiceVisible(dev)) {
-    static const char kHintsMore[] = "Back\nNext Pg\nPrev\nNext";
-    dsn_button_hints(kHintsMore, static_cast<int>(sizeof(kHintsMore) - 1));
+    hints = i18n::tr(StrId::HINT_PLAYER_MORE);
   } else if (!_choices.empty()) {
-    static const char kHintsChoose[] = "Back\nSelect\nPrev\nNext";
-    dsn_button_hints(kHintsChoose, static_cast<int>(sizeof(kHintsChoose) - 1));
+    hints = i18n::tr(StrId::HINT_PLAYER_CHOOSE);
   } else {
-    static const char kHintsEnd[] = "Back\nMenu\nPrev\nNext";
-    dsn_button_hints(kHintsEnd, static_cast<int>(sizeof(kHintsEnd) - 1));
+    hints = i18n::tr(StrId::HINT_PLAYER_END);
   }
+  dsn_button_hints(hints, static_cast<int>(std::strlen(hints)));
 
   const uint32_t dtPreRefresh = PerfLog::nowSec() - t0;
   const PerfCounters dc = PerfLog::snapshot() - c0;
@@ -1500,7 +1502,7 @@ bool StoryPlayer::runConfirmDialog(const dsn_device_info& dev, const char* title
 
   auto drawDlg = [&]() {
     modal = neu::drawCenteredModalFrame(dev, baseW, contentH, bounds,
-                                        title ? title : "Confirm");
+                                        title ? title : i18n::tr(StrId::BTN_CONFIRM));
     const int innerPadW = modal.innerW - 32;
     const int btnGap = 12;
     const int btnW = (innerPadW - btnGap) / 2;
@@ -1532,11 +1534,11 @@ bool StoryPlayer::runConfirmDialog(const dsn_device_info& dev, const char* title
                       DSN_TEXT_BOLD | (isSel ? DSN_TEXT_INVERTED : 0));
     };
 
-    drawBtn(cancelRect, "Cancel", sel == 0);
-    drawBtn(confirmRect, confirmLabel ? confirmLabel : "Confirm", sel == 1);
+    drawBtn(cancelRect, i18n::tr(StrId::BTN_CANCEL), sel == 0);
+    drawBtn(confirmRect, confirmLabel ? confirmLabel : i18n::tr(StrId::BTN_CONFIRM), sel == 1);
 
-    static const char kHints[] = "Cancel\nSelect\nLeft\nRight";
-    dsn_button_hints(kHints, static_cast<int>(sizeof(kHints) - 1));
+    const char* hints = i18n::tr(StrId::HINT_CONFIRM);
+    dsn_button_hints(hints, static_cast<int>(std::strlen(hints)));
     dsn_refresh();
   };
 
@@ -1612,7 +1614,8 @@ bool StoryPlayer::runChapterPicker(const dsn_device_info& dev, neu::ModalBounds&
       std::snprintf(pg, sizeof(pg), "%d / %d", pageIdx + 1, totalPages);
     }
 
-    modal = neu::drawCenteredModalFrame(dev, baseW, contentH, bounds, "Rewind to...",
+    modal = neu::drawCenteredModalFrame(dev, baseW, contentH, bounds,
+                                        i18n::tr(StrId::STORY_MENU_REWIND_TO),
                                         totalPages > 1 ? pg : nullptr);
 
     int currY = modal.innerY;
@@ -1645,8 +1648,8 @@ bool StoryPlayer::runChapterPicker(const dsn_device_info& dev, neu::ModalBounds&
       neu::drawDownTriangle(modal.innerX + modal.innerW / 2, currY + (arrowRowH - 7) / 2);
     }
 
-    static const char kHints[] = "Back\nRewind\nUp\nDown";
-    dsn_button_hints(kHints, static_cast<int>(sizeof(kHints) - 1));
+    const char* hints = i18n::tr(StrId::HINT_CHAPTERS);
+    dsn_button_hints(hints, static_cast<int>(std::strlen(hints)));
     dsn_refresh();
   };
 
@@ -1708,8 +1711,9 @@ bool StoryPlayer::runChapterPicker(const dsn_device_info& dev, neu::ModalBounds&
 
       const auto& chosenItem = items[static_cast<size_t>(pick)];
       const std::string msg =
-          "Rewind to \"" + chosenItem.second + "\"?\n\nProgress after this point will be lost.";
-      if (!runConfirmDialog(dev, "Confirm Rewind", msg, "Rewind", bounds)) {
+          i18n::format(i18n::tr(StrId::CONFIRM_REWIND_TO_FMT), chosenItem.second.c_str());
+      if (!runConfirmDialog(dev, i18n::tr(StrId::CONFIRM_REWIND_TITLE), msg,
+                            i18n::tr(StrId::BTN_REWIND), bounds)) {
         drawPicker();
         continue;
       }
@@ -1734,23 +1738,23 @@ bool StoryPlayer::runStoryMenu(const dsn_device_info& dev) {
 
   std::vector<std::string> options;
   std::vector<MenuAction> actions;
-  auto addOption = [&](const char* label, MenuAction act) {
-    options.emplace_back(label);
+  auto addOption = [&](StrId id, MenuAction act) {
+    options.emplace_back(i18n::tr(id));
     actions.push_back(act);
   };
 
-  addOption("Resume Story", MenuAction::Resume);
+  addOption(StrId::STORY_MENU_RESUME, MenuAction::Resume);
   if (_saveStore.hasUnnamedCheckpoint()) {
-    addOption("Rewind to last checkpoint", MenuAction::RewindLast);
+    addOption(StrId::STORY_MENU_REWIND_LAST, MenuAction::RewindLast);
   }
   if (_saveStore.hasNamedCheckpoints()) {
-    addOption("Rewind to...", MenuAction::RewindNamed);
+    addOption(StrId::STORY_MENU_REWIND_TO, MenuAction::RewindNamed);
   }
-  addOption("Restart Story", MenuAction::Restart);
+  addOption(StrId::STORY_MENU_RESTART, MenuAction::Restart);
   if (_settings) {
-    addOption("Settings", MenuAction::Settings);
+    addOption(StrId::STORY_MENU_SETTINGS, MenuAction::Settings);
   }
-  addOption("Back to Library", MenuAction::BackToLibrary);
+  addOption(StrId::STORY_MENU_BACK_TO_LIB, MenuAction::BackToLibrary);
 
   int sel = 0;
   const int w = dev.width;
@@ -1769,7 +1773,8 @@ bool StoryPlayer::runStoryMenu(const dsn_device_info& dev) {
   neu::ModalRect modal{};
 
   auto drawMenu = [&]() {
-    modal = neu::drawCenteredModalFrame(dev, baseW, contentH, bounds, "Story Menu");
+    modal = neu::drawCenteredModalFrame(dev, baseW, contentH, bounds,
+                                        i18n::tr(StrId::STORY_MENU_TITLE));
 
     for (size_t i = 0; i < options.size(); ++i) {
       const int y = modal.innerY + static_cast<int>(i) * rowH;
@@ -1783,8 +1788,8 @@ bool StoryPlayer::runStoryMenu(const dsn_device_info& dev) {
                       isSel ? (DSN_TEXT_BOLD | DSN_TEXT_INVERTED) : 0);
     }
 
-    static const char kHints[] = "Resume\nSelect\nUp\nDown";
-    dsn_button_hints(kHints, static_cast<int>(sizeof(kHints) - 1));
+    const char* hints = i18n::tr(StrId::HINT_STORY_MENU);
+    dsn_button_hints(hints, static_cast<int>(std::strlen(hints)));
     dsn_refresh();
   };
 
@@ -1827,9 +1832,9 @@ bool StoryPlayer::runStoryMenu(const dsn_device_info& dev) {
 
         case MenuAction::RewindLast: {
           if (runConfirmDialog(
-                  dev, "Confirm Rewind",
-                  "Rewind to the last checkpoint?\n\nCurrent progress will be lost.",
-                  "Rewind", bounds)) {
+                  dev, i18n::tr(StrId::CONFIRM_REWIND_TITLE),
+                  i18n::tr(StrId::CONFIRM_REWIND_LAST_MSG),
+                  i18n::tr(StrId::BTN_REWIND), bounds)) {
             const int cpIdx = _saveStore.unnamedCheckpointIndex();
             if (cpIdx >= 0 && restoreCheckpointByIndex(dev, static_cast<size_t>(cpIdx))) {
               return false;
@@ -1860,9 +1865,9 @@ bool StoryPlayer::runStoryMenu(const dsn_device_info& dev) {
 
         case MenuAction::Restart:
           if (runConfirmDialog(
-                  dev, "Confirm Restart",
-                  "Restart story from the beginning?\n\nProgress and checkpoints will be lost.",
-                  "Restart", bounds)) {
+                  dev, i18n::tr(StrId::CONFIRM_RESTART_TITLE),
+                  i18n::tr(StrId::CONFIRM_RESTART_MSG),
+                  i18n::tr(StrId::BTN_RESTART), bounds)) {
             _saveStore.clearAll(_fsOps);
             startFresh();
             rebuildLayout(dev);
@@ -1890,7 +1895,7 @@ bool StoryPlayer::run(const dsn_device_info& dev, const std::string& storyBinPat
     dsn_clear();
     const int bodyH = dsn_line_height(DSN_FONT_BODY);
     drawTextClamped(kMarginX, dev.height / 2 - bodyH, dev.width - kMarginX * 2, bodyH,
-                    _errorMsg.empty() ? "Failed to open story" : _errorMsg,
+                    _errorMsg.empty() ? std::string(i18n::tr(StrId::STORY_ERR_OPEN)) : _errorMsg,
                     DSN_FONT_BODY, DSN_ALIGN_CENTER, DSN_TEXT_BOLD);
     dsn_refresh();
     dsn_wait_event();

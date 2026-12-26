@@ -319,8 +319,67 @@ PY
 fi
 
 if command -v node >/dev/null 2>&1 && [[ -f "$ROOT/test/test_plugin.js" ]]; then
-  echo "[test 11] WebUI plugin.js (.eenk unpack, catalog, CrossPoint HTTP contract)..."
+  echo "[test 11] WebUI plugin.js (.eenk unpack, catalog, CrossPoint HTTP contract, i18n)..."
   node "$ROOT/test/test_plugin.js"
 fi
+
+# 12. Runtime i18n via dsn_locale() (DESSEN_LOCALE=fr) + printf format-specifier parity
+echo "[test 12] Runtime i18n (DESSEN_LOCALE=fr, UTF-8 uppercase, printf parity)..."
+python3 - "$ROOT/src/i18n" <<'PY'
+import re, sys
+from pathlib import Path
+
+i18n_dir = Path(sys.argv[1])
+keys = re.findall(r"X\(([A-Z0-9_]+)\)", (i18n_dir / "StringIds.h").read_text(encoding="utf-8"))
+assert keys, "No keys parsed from StringIds.h"
+
+def parse_table(path: Path) -> dict[str, str]:
+    text = path.read_text(encoding="utf-8")
+    # Expand EENK_FR_NBSP literal macro so adjacent C string literals concatenate cleanly.
+    text = text.replace("EENK_FR_NBSP", '"\\u00A0"')
+    out: dict[str, str] = {}
+    for m in re.finditer(r"\{StrId::([A-Z0-9_]+),\s*((?:\"(?:[^\"\\]|\\.)*\"\s*)+)\}", text):
+        parts = re.findall(r"\"((?:[^\"\\]|\\.)*)\"", m.group(2))
+        out[m.group(1)] = "".join(parts)
+    return out
+
+def fmt_specs(s: str) -> list[str]:
+    return [m.group(0) for m in re.finditer(r"%(?:%|[-+0 #]*\d*(?:\.\d+)?[hlL]*[diuoxXfFeEgGaAcspn])", s) if m.group(0) != "%%"]
+
+en = parse_table(i18n_dir / "lang_en.cpp")
+fr = parse_table(i18n_dir / "lang_fr.cpp")
+assert set(en.keys()) == set(keys), f"lang_en mismatch: {set(keys) ^ set(en.keys())}"
+assert set(fr.keys()) == set(keys), f"lang_fr missing keys: {set(keys) - set(fr.keys())}"
+for k in keys:
+    if fmt_specs(en[k]) != fmt_specs(fr[k]):
+        raise SystemExit(f"printf spec mismatch for {k}: en={fmt_specs(en[k])} fr={fmt_specs(fr[k])}")
+print(f"  table parity OK ({len(keys)} keys in EN & FR)")
+PY
+
+FR_EMPTY="$STAGING/fr_empty"
+rm -rf "$FR_EMPTY" && mkdir -p "$FR_EMPTY/app"
+fr_empty_out="$(printf "b" | DESSEN_LOCALE=fr-FR DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
+  DESSEN_FS_ROOT="$FR_EMPTY" "$RUNNER" "$APP")"
+echo "$fr_empty_out" | grep -q "Aucune histoire" || { echo "FAIL: missing French empty heading"; exit 1; }
+echo "$fr_empty_out" | grep -q "Parcourir le catalogue" || { echo "FAIL: missing French Catalog CTA"; exit 1; }
+
+if [[ -f "$STAGING/stories/love/story.bin" ]]; then
+  FR_LIB="$STAGING/fr_lib"
+  rm -rf "$FR_LIB" && mkdir -p "$FR_LIB/stories/love" "$FR_LIB/app/fonts"
+  cp "$STAGING/stories/love"/* "$FR_LIB/stories/love/"
+  cp "$PLUGIN_DIR/fonts"/*.epdfont "$FR_LIB/app/fonts/"
+
+  # Library Menu -> About & Help -> Back -> Settings -> Back -> Back -> Open Love -> Story Menu
+  fr_ui_out="$(printf "CnncbpcbbccC" | DESSEN_LOCALE=fr DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
+    DESSEN_FS_ROOT="$FR_LIB" "$RUNNER" "$APP")"
+  echo "$fr_ui_out" | grep -q "Catalogue d'histoires" || { echo "FAIL: missing French Catalog menu item"; exit 1; }
+  echo "$fr_ui_out" | grep -q "À PROPOS & AIDE" || { echo "FAIL: UTF-8 uppercase failed for À PROPOS & AIDE"; exit 1; }
+  echo "$fr_ui_out" | grep -q "PARAMÈTRES" || { echo "FAIL: UTF-8 uppercase failed for PARAMÈTRES"; exit 1; }
+  echo "$fr_ui_out" | grep -q "Police de l'histoire" || { echo "FAIL: missing French Use story font label"; exit 1; }
+  echo "$fr_ui_out" | grep -q "CHG 72%" || { echo "FAIL: missing French battery label"; exit 1; }
+  echo "$fr_ui_out" | grep -q "Reprendre l'histoire" || { echo "FAIL: missing French Story Menu Resume"; exit 1; }
+  echo "$fr_ui_out" | grep -q "Retour à la bibliothèque" || { echo "FAIL: missing French Back to Library"; exit 1; }
+fi
+echo "  PASS"
 
 echo "All eenk-dessen tests passed!"
