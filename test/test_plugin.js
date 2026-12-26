@@ -6,7 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
 
-const plugin = require('../plugin.js');
+const plugin = require('../eenk.crosspoint-plugin/plugin.js');
 
 /* ── Helpers to construct valid eenk binaries, ENKM media & ZIP archives ─ */
 
@@ -616,11 +616,26 @@ async function run() {
   ]);
 
   // 11. Validate manifest.json
-  const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'manifest.json'), 'utf8'));
+  const manifest = JSON.parse(
+    fs.readFileSync(path.join(__dirname, '..', 'eenk.crosspoint-plugin', 'manifest.json'), 'utf8')
+  );
+  assert.strictEqual(manifest.name, 'eenk');
   assert.strictEqual(manifest.title, 'eenk');
   assert.strictEqual(manifest.mount, 'files');
   assert.deepStrictEqual(manifest.requires, ['psram']);
-  assert.ok(Array.isArray(manifest.files) && manifest.files.includes('plugin.js') && manifest.files.includes('app.bin'));
+  assert.deepStrictEqual(manifest.compatibility, {
+    firmware_family: ['crosspoint'],
+    plugin_api_min: 1,
+    recommended: { min_psram_mb: 4 },
+  });
+  assert.ok(
+    Array.isArray(manifest.files) &&
+      manifest.files.includes('manifest.json') &&
+      manifest.files.includes('plugin.js') &&
+      manifest.files.includes('app.bin') &&
+      manifest.files.includes('README.md') &&
+      manifest.files.includes('DETAILS.md')
+  );
 
   console.log('  PASS (all plugin.js unit, merge, ENKM thumbnail & HTTP contract tests passed)');
 }

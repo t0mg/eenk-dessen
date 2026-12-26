@@ -99,13 +99,15 @@ When your reader's Wi-Fi File Transfer server is running, `eenk` mounts a **Stor
 
 ### 1. Copy the plugin to your SD card
 
-Build the device bundle with `make device` (or grab a release archive) and copy the `eenk/` folder into `/plugins/` on your reader's MicroSD card:
+Copy the contents of [`eenk.crosspoint-plugin/`](eenk.crosspoint-plugin/) (or run `make device` to rebuild `app.bin` and stage `build/sd/plugins/eenk/`) into `/plugins/eenk/` on your reader's MicroSD card:
 
 ```text
 /plugins/eenk/
 ├── manifest.json
 ├── app.bin
 ├── plugin.js
+├── README.md
+├── DETAILS.md
 └── fonts/
     ├── serif.epdfont
     ├── serif-bold.epdfont
@@ -154,11 +156,14 @@ Build the device bundle with `make device` (or grab a release archive) and copy 
 git clone --recurse-submodules <repo-url>
 cd eenk-dessen
 
-# Build 1 MiB desktop-runner binary, verify 100% pure RV32IM, and run all 11 tests
+# Build 1 MiB desktop-runner binary, verify 100% pure RV32IM, check Plugin Hub contract, and run all 11 tests
 make test
 
-# Build & stage the 4 MiB PSRAM CrossPoint plugin bundle in build/sd/plugins/eenk/
+# Build 4 MiB PSRAM app.bin into eenk.crosspoint-plugin/ & stage build/sd/plugins/eenk/
 make device
+
+# Validate eenk.crosspoint-plugin/ against the CrossPoint Plugin Hub publishing contract
+make check-hub
 
 # Regenerate all deterministic 480x800 e-ink screenshots in docs/screenshots/
 make screenshots
@@ -186,9 +191,12 @@ After UI changes, run `make screenshots` and inspect `git diff docs/screenshots/
 
 ```text
 ├── Makefile
-├── manifest.json               # CrossPoint plugin metadata ("mount": "files", "requires": ["psram"])
-├── plugin.js                   # CrossPoint /files WebUI Story Manager extension
-├── assets/
+├── eenk.crosspoint-plugin/     # CrossPoint Plugin Hub installable payload
+│   ├── manifest.json           # Plugin metadata (name="eenk", mount="files", requires=["psram"])
+│   ├── app.bin                 # Built 4 MiB PSRAM pure RV32IM binary (`make device`)
+│   ├── plugin.js               # CrossPoint /files WebUI Story Manager extension
+│   ├── README.md               # Concise installable plugin README
+│   ├── DETAILS.md              # On-device Plugin Hub Details page
 │   └── fonts/                  # Bundled Literata serif & serif-small .epdfont families
 ├── deps/
 │   ├── dessen/                 # Free-Ink/dessen (RV32IM SDK + desktop runner)
@@ -215,7 +223,8 @@ After UI changes, run `make screenshots` and inspect `git diff docs/screenshots/
 │   ├── StoryPlayer.cpp/.h      # Ink story player, Story Menu & Chapter/Checkpoint rewind
 │   └── main.cpp                # Entry point & sleep auto-resume coordinator
 ├── tools/
-│   ├── export_builtin_fonts.py # Converts TTF fonts into bundled assets/fonts/*.epdfont
+│   ├── check_hub_contract.py   # Validates eenk.crosspoint-plugin/ against Plugin Hub rules
+│   ├── export_builtin_fonts.py # Converts TTF fonts into bundled eenk.crosspoint-plugin/fonts/
 │   ├── gen_qr.py               # Regenerates src/EenkQr.h from a URL
 │   ├── gen_screenshots.sh      # Generates deterministic 480x800 screenshots in docs/screenshots/
 │   └── verify_isa.py           # Asserts 100% pure 32-bit RV32IM instructions in ELF

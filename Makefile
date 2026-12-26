@@ -2,9 +2,10 @@
 #
 # Targets:
 #   make              Build build/eenk.bin (1 MiB guest RAM, desktop-runner compatible)
-#   make device       Stage build/sd/plugins/eenk/ (4 MiB PSRAM build + manifest.json)
+#   make device       Build 4 MiB PSRAM app.bin into eenk.crosspoint-plugin/ & stage build/sd/plugins/eenk/
 #   make runner       Build the desktop dessen runner (deps/dessen/build/dessen)
 #   make verify-isa   Assert every instruction in build/eenk.elf is legal RV32IM
+#   make check-hub    Validate eenk.crosspoint-plugin/ against the CrossPoint Plugin Hub contract
 #   make size         Show ELF section sizes and binary footprint
 #   make test         Run smoke tests in the desktop runner (with PNG snapshot)
 #   make screenshots  Generate deterministic e-ink screenshots in docs/screenshots/
@@ -112,8 +113,9 @@ OBJS := $(patsubst %.S,$(OUT)/obj/%.o,$(APP_ASM_SRCS)) \
         $(patsubst $(INKCPP_DIR)/%.cpp,$(OUT)/obj/inkcpp/%.o,$(INKCPP_SRCS))
 
 RUNNER := $(DESSEN_DIR)/build/dessen
+PLUGIN_DIR := eenk.crosspoint-plugin
 
-.PHONY: all runner verify-isa size device test screenshots clean
+.PHONY: all runner verify-isa check-hub size device test screenshots clean
 
 all: $(OUT)/eenk.bin
 
@@ -167,17 +169,21 @@ $(OUT)/eenk-device.elf: $(OBJS) src/runtime/app.ld
 	  -Wl,--gc-sections -Wl,--no-relax -Wl,--no-warn-rwx-segments \
 	  -Wl,-Map=$(OUT)/eenk-device.map $(OBJS) $(LDLIBS) -o $@
 
+check-hub:
+	python3 tools/check_hub_contract.py .
+
 device: $(OUT)/eenk-device.elf
 	python3 tools/verify_isa.py $(OBJDUMP) $(OUT)/eenk-device.elf
-	@mkdir -p $(OUT)/sd/plugins/eenk/fonts
-	$(OBJCOPY) -O binary $(OUT)/eenk-device.elf $(OUT)/sd/plugins/eenk/app.bin
-	cp manifest.json $(OUT)/sd/plugins/eenk/manifest.json
-	cp plugin.js $(OUT)/sd/plugins/eenk/plugin.js
-	@if [ -d assets/fonts ]; then cp assets/fonts/*.epdfont $(OUT)/sd/plugins/eenk/fonts/; fi
-	@ls -lh $(OUT)/sd/plugins/eenk/app.bin $(OUT)/sd/plugins/eenk/plugin.js $(OUT)/sd/plugins/eenk/manifest.json $(OUT)/sd/plugins/eenk/fonts/
-	@echo "Staged 4 MiB PSRAM plugin at $(OUT)/sd/plugins/eenk/"
+	$(OBJCOPY) -O binary $(OUT)/eenk-device.elf $(PLUGIN_DIR)/app.bin
+	chmod 644 $(PLUGIN_DIR)/app.bin
+	python3 tools/check_hub_contract.py .
+	@rm -rf $(OUT)/sd/plugins/eenk
+	@mkdir -p $(OUT)/sd/plugins/eenk
+	cp -R $(PLUGIN_DIR)/. $(OUT)/sd/plugins/eenk/
+	@ls -lh $(PLUGIN_DIR)/app.bin $(PLUGIN_DIR)/plugin.js $(PLUGIN_DIR)/manifest.json $(PLUGIN_DIR)/fonts/
+	@echo "Updated $(PLUGIN_DIR)/app.bin and staged 4 MiB PSRAM plugin at $(OUT)/sd/plugins/eenk/"
 
-test: $(OUT)/eenk.bin verify-isa runner
+test: $(OUT)/eenk.bin verify-isa runner check-hub
 	bash test/run_tests.sh
 
 screenshots: $(OUT)/eenk.bin runner

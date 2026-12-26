@@ -4,6 +4,7 @@ build/
 *.elf
 *.bin
 !test/fixtures/**/*.bin
+!eenk.crosspoint-plugin/app.bin
 *.map
 *.png
 !docs/screenshots/*.png

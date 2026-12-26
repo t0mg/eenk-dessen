@@ -84,9 +84,11 @@ run_snap() {
 #   2: PSYPHON               (psyphon)
 #   3: Row, Row, Row         (row_row_row)
 #   4: The Intercept         (the_intercept)
+FONTS_DIR="$ROOT/eenk.crosspoint-plugin/fonts"
+
 LIB_FS="$STAGING/lib"
 mkdir -p "$LIB_FS/stories" "$LIB_FS/app/fonts"
-cp "$ROOT/assets/fonts"/*.epdfont "$LIB_FS/app/fonts/"
+cp "$FONTS_DIR"/*.epdfont "$LIB_FS/app/fonts/"
 for s in let_that_sink_in love psyphon row_row_row the_intercept; do
   mkdir -p "$LIB_FS/stories/$s"
   cp "$STORY_SRC/$s"/*.bin "$LIB_FS/stories/$s/" 2>/dev/null || true
@@ -154,7 +156,7 @@ done
 # Stage a library with 1 installed story (Love) so the catalog shows both "Installed" and installable cards.
 CAT_FS="$STAGING/cat"
 mkdir -p "$CAT_FS/stories/love" "$CAT_FS/app/fonts"
-cp "$ROOT/assets/fonts"/*.epdfont "$CAT_FS/app/fonts/"
+cp "$FONTS_DIR"/*.epdfont "$CAT_FS/app/fonts/"
 cp "$STORY_SRC/love"/* "$CAT_FS/stories/love/"
 
 # 9. Built-in Story Catalog list — Page 1 with 1-bit cover thumbnails and Installed badge.
@@ -169,7 +171,7 @@ run_snap "Ccnnc" "$CAT_FS" "$OUT_DIR/catalog_detail.png" "$NET_FS"
 echo "  [11/11] checkpoints_rewind.png"
 CP_FS="$STAGING/cp"
 mkdir -p "$CP_FS/stories/checkpoints_demo" "$CP_FS/app/fonts"
-cp "$ROOT/assets/fonts"/*.epdfont "$CP_FS/app/fonts/"
+cp "$FONTS_DIR"/*.epdfont "$CP_FS/app/fonts/"
 cp "$ROOT/test/fixtures/checkpoints_demo/story.bin" "$CP_FS/stories/checkpoints_demo/"
 # Advance through Act I and Act II to record both named chapters, then open "Rewind to..."
 printf "cccccc" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \

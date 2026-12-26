@@ -6,8 +6,9 @@ import re
 import struct
 import sys
 
-SRC_DIR = "/home/tom/dev/eenk/lib/EpdFont/src/builtinFonts"
-OUT_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", "fonts")
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SRC_DIR = os.path.join(REPO_ROOT, "deps", "eenk", "lib", "EpdFont", "src", "builtinFonts")
+OUT_DIR = os.path.join(REPO_ROOT, "eenk.crosspoint-plugin", "fonts")
 
 FONTS = [
     ("literata_medium_2b.h", "serif.epdfont"),

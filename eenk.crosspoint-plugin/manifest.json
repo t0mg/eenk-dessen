@@ -1,14 +1,24 @@
 {
+  "name": "eenk",
   "title": "eenk",
-  "version": "0.1.0",
-  "description": "Play Ink interactive fiction stories with custom fonts and illustrations",
+  "description": "Play Ink interactive fiction stories with custom fonts, illustrations, and a built-in Story Catalog.",
   "author": "t0mg",
+  "version": "0.1.0",
   "mount": "files",
   "requires": ["psram"],
+  "compatibility": {
+    "firmware_family": ["crosspoint"],
+    "plugin_api_min": 1,
+    "recommended": {
+      "min_psram_mb": 4
+    }
+  },
   "files": [
     "manifest.json",
     "app.bin",
     "plugin.js",
+    "README.md",
+    "DETAILS.md",
     "fonts/serif.epdfont",
     "fonts/serif-bold.epdfont",
     "fonts/serif-italic.epdfont",

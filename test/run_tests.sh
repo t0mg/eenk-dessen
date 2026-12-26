@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 RUNNER="$ROOT/deps/dessen/build/dessen"
 APP="$ROOT/build/eenk.bin"
+PLUGIN_DIR="$ROOT/eenk.crosspoint-plugin"
 STAGING="$ROOT/test/staging"
 
 if [[ ! -x "$RUNNER" ]]; then
@@ -19,7 +20,7 @@ fi
 # 1. Verify non-PSRAM boards cleanly exit with DSN_EXIT_NEEDS (103).
 echo "[test 1] Non-PSRAM board rejection (expect exit 103)..."
 set +e
-printf "" | DESSEN_BOARD=buttons DESSEN_MANIFEST="$ROOT/manifest.json" \
+printf "" | DESSEN_BOARD=buttons DESSEN_MANIFEST="$PLUGIN_DIR/manifest.json" \
   "$RUNNER" "$APP" >/dev/null 2>&1
 rc=$?
 set -e
@@ -39,8 +40,8 @@ fi
 
 rm -rf "$STAGING"
 mkdir -p "$STAGING/stories" "$STAGING/app/fonts"
-if [[ -d "$ROOT/assets/fonts" ]]; then
-  cp "$ROOT/assets/fonts"/*.epdfont "$STAGING/app/fonts/" 2>/dev/null || true
+if [[ -d "$PLUGIN_DIR/fonts" ]]; then
+  cp "$PLUGIN_DIR/fonts"/*.epdfont "$STAGING/app/fonts/" 2>/dev/null || true
 fi
 if [[ -n "$STORY_SRC" ]]; then
   for s in psyphon the_intercept love let_that_sink_in row_row_row; do
@@ -180,7 +181,7 @@ if [[ -f "$STAGING/stories/love/story.bin" ]]; then
   SET_STG="$STAGING/set_test"
   rm -rf "$SET_STG" && mkdir -p "$SET_STG/stories/love" "$SET_STG/app/fonts"
   cp "$STAGING/stories/love"/* "$SET_STG/stories/love/"
-  cp "$ROOT/assets/fonts"/*.epdfont "$SET_STG/app/fonts/"
+  cp "$PLUGIN_DIR/fonts"/*.epdfont "$SET_STG/app/fonts/"
 
   # 9a. Library Menu (C) -> [0: Story Catalog, 1: Settings, 2: About & Help]
   #     -> About & Help (nnc) -> Back (b) -> Settings (pc) ->
