@@ -22,8 +22,7 @@
   const CATALOG_BASE_URL = 'https://t0mg.github.io/eenk/stories/';
   const STORIES_DIR = '/stories';
   const TEMP_DL_FILENAME = 'eenk_dl_tmp.bin';
-  const MAX_PROBE_BIN_BYTES = 2 * 1024 * 1024;
-  const MAX_PROBE_MEDIA_BYTES = 1536 * 1024;
+  const MAX_PROBE_MEDIA_PREFIX_BYTES = 160 * 1024;
 
   /* ── String, hash & metadata helpers (matching EenkCore) ────────────── */
 
@@ -905,9 +904,203 @@
     return Object.keys(rawJson).map((slug) => resolveCatalogEntry(slug, rawJson[slug], baseUrl));
   }
 
+  function concatChunks(chunks, totalLength, limit) {
+    const outLen = typeof limit === 'number' ? Math.min(totalLength, limit) : totalLength;
+    const out = new Uint8Array(outLen);
+    let offset = 0;
+    for (let i = 0; i < chunks.length && offset < outLen; i++) {
+      const c = chunks[i];
+      const take = Math.min(c.length, outLen - offset);
+      out.set(take === c.length ? c : c.subarray(0, take), offset);
+      offset += take;
+    }
+    return out;
+  }
+
+  /**
+   * Stream only the first `maxBytes` of a response and abort the connection
+   * immediately once enough bytes arrive (e.g. 128 bytes for StoryMetadata).
+   */
+  async function readResponsePrefix(url, maxBytes, fetchFn) {
+    const fn = getFetch(fetchFn);
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const res = await fn(url, controller ? { signal: controller.signal } : undefined);
+    if (!res.ok) return null;
+
+    if (!res.body || typeof res.body.getReader !== 'function') {
+      const full = new Uint8Array(await res.arrayBuffer());
+      return full.length > maxBytes ? full.subarray(0, maxBytes) : full;
+    }
+
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (total < maxBytes) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value && value.length) {
+          chunks.push(value);
+          total += value.length;
+        }
+      }
+    } catch (err) {
+      if (!err || err.name !== 'AbortError') throw err;
+    } finally {
+      try {
+        if (controller) controller.abort();
+      } catch (_) {}
+      try {
+        await reader.cancel();
+      } catch (_) {}
+      try {
+        reader.releaseLock();
+      } catch (_) {}
+    }
+
+    return concatChunks(chunks, total, maxBytes);
+  }
+
+  /**
+   * Stream an ENKM .media file and abort as soon as the @thumbnail (or @cover)
+   * payload finishes arriving — or immediately after reading the <1 KB header
+   * if neither image lies within `maxBytes` (default 160 KB).
+   */
+  async function fetchMediaThumbnailStreaming(url, options) {
+    const opts = options || {};
+    const fn = getFetch(opts.fetchFn);
+    const maxBytes = opts.maxBytes || MAX_PROBE_MEDIA_PREFIX_BYTES;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const res = await fn(url, controller ? { signal: controller.signal } : undefined);
+    if (!res.ok) return null;
+
+    if (!res.body || typeof res.body.getReader !== 'function') {
+      return extractMediaCover(new Uint8Array(await res.arrayBuffer()));
+    }
+
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    let dirParsed = false;
+    let dirEnd = 0;
+    let chosen = null;
+    let stopAt = 0;
+    const thumbHash = fnv1a32('@thumbnail');
+    const coverHash = fnv1a32('@cover');
+
+    const abortNow = async () => {
+      try {
+        if (controller) controller.abort();
+      } catch (_) {}
+      try {
+        await reader.cancel();
+      } catch (_) {}
+      try {
+        reader.releaseLock();
+      } catch (_) {}
+    };
+
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value && value.length) {
+          chunks.push(value);
+          total += value.length;
+        }
+
+        // Parse 8-byte ENKM header as soon as available
+        if (dirEnd === 0 && total >= 8) {
+          const hdr = concatChunks(chunks, total, 8);
+          if (hdr[0] !== 0x45 || hdr[1] !== 0x4e || hdr[2] !== 0x4b || hdr[3] !== 0x4d) {
+            await abortNow();
+            return null;
+          }
+          const numEntries = Math.min(new DataView(hdr.buffer).getUint32(4, true), 512);
+          dirEnd = 8 + numEntries * 20;
+          if (numEntries === 0 || dirEnd > maxBytes) {
+            await abortNow();
+            return null;
+          }
+        }
+
+        // Parse ENKM dictionary once its bytes have arrived (typically <1 KB)
+        if (!dirParsed && dirEnd > 0 && total >= dirEnd) {
+          dirParsed = true;
+          const dirBuf = concatChunks(chunks, total, dirEnd);
+          const view = new DataView(dirBuf.buffer, dirBuf.byteOffset, dirBuf.byteLength);
+          const numEntries = (dirEnd - 8) / 20;
+          let thumbEntry = null;
+          let coverEntry = null;
+
+          for (let i = 0; i < numEntries; i++) {
+            const off = 8 + i * 20;
+            const hash = view.getUint32(off, true);
+            const blobOffset = view.getUint32(off + 4, true);
+            const size = view.getUint32(off + 8, true);
+            const width = view.getUint32(off + 12, true);
+            const height = view.getUint32(off + 16, true);
+            if (width === 0 || height === 0 || width > 1024 || height > 1024) continue;
+            const minBytes = Math.ceil(width / 8) * height;
+            if (size < minBytes) continue;
+            if (hash === thumbHash) {
+              thumbEntry = { offset: blobOffset, size: minBytes, end: blobOffset + minBytes, width, height };
+            } else if (hash === coverHash) {
+              coverEntry = { offset: blobOffset, size: minBytes, end: blobOffset + minBytes, width, height };
+            }
+          }
+
+          if (thumbEntry && thumbEntry.end <= maxBytes) {
+            chosen = thumbEntry;
+          } else if (coverEntry && coverEntry.end <= maxBytes) {
+            chosen = coverEntry;
+          } else {
+            // Neither @thumbnail nor @cover fits within the prefix budget -> abort early
+            await abortNow();
+            return null;
+          }
+          stopAt = chosen.end;
+        }
+
+        if (stopAt > 0 && total >= stopAt) {
+          await abortNow();
+          const full = concatChunks(chunks, total, stopAt);
+          return {
+            width: chosen.width,
+            height: chosen.height,
+            data: full.slice(chosen.offset, chosen.offset + chosen.size),
+          };
+        }
+
+        if (total >= maxBytes) {
+          await abortNow();
+          break;
+        }
+      }
+    } catch (err) {
+      if (!err || err.name !== 'AbortError') {
+        await abortNow();
+        throw err;
+      }
+    }
+
+    // Reached clean EOF before maxBytes (small .media file)
+    await abortNow();
+    if (chosen && total >= chosen.end) {
+      const full = concatChunks(chunks, total, chosen.end);
+      return {
+        width: chosen.width,
+        height: chosen.height,
+        data: full.slice(chosen.offset, chosen.offset + chosen.size),
+      };
+    }
+    return extractMediaCover(concatChunks(chunks, total));
+  }
+
   /**
    * Lazily probe an installed story on SD for its real StoryMetadata (title/author)
-   * and 1-bit ENKM @thumbnail from its .media sidecar.
+   * and 1-bit ENKM @thumbnail from its .media sidecar, streaming only the needed
+   * prefix bytes and aborting early to avoid full-file downloads over ESP32 Wi-Fi.
    */
   async function probeInstalledStoryOnSd(installedItem, options) {
     const opts = options || {};
@@ -917,9 +1110,7 @@
     const out = { probed: true, title: '', author: '', fontName: '', coverBitmap: null };
 
     let binPath = null;
-    let binSize = 0;
     let mediaPath = null;
-    let mediaSize = 0;
 
     if (installedItem.isDirectory) {
       const children = await listDir(installedItem.path, fn);
@@ -929,22 +1120,20 @@
         const low = c.name.toLowerCase();
         if (low.endsWith('.bin') && !binPath) {
           binPath = installedItem.path + '/' + c.name;
-          binSize = c.size || 0;
         } else if (low.endsWith('.media') && !mediaPath) {
           mediaPath = installedItem.path + '/' + c.name;
-          mediaSize = c.size || 0;
         }
       }
     } else if (/\.bin$/i.test(installedItem.name)) {
       binPath = installedItem.path;
-      binSize = installedItem.size || 0;
+      mediaPath = installedItem.path.replace(/\.bin$/i, '.media');
     }
 
-    if (needMeta && binPath && binSize <= MAX_PROBE_BIN_BYTES) {
+    if (needMeta && binPath) {
       try {
-        const res = await fn('/download?path=' + encodeURIComponent(binPath));
-        if (res.ok) {
-          const meta = parseStoryMetadata(new Uint8Array(await res.arrayBuffer()));
+        const hdr = await readResponsePrefix('/download?path=' + encodeURIComponent(binPath), 128, fn);
+        if (hdr) {
+          const meta = parseStoryMetadata(hdr);
           if (meta) {
             out.title = meta.title;
             out.author = meta.author;
@@ -954,12 +1143,12 @@
       } catch (_) {}
     }
 
-    if (needMedia && mediaPath && mediaSize <= MAX_PROBE_MEDIA_BYTES) {
+    if (needMedia && mediaPath) {
       try {
-        const res = await fn('/download?path=' + encodeURIComponent(mediaPath));
-        if (res.ok) {
-          out.coverBitmap = extractMediaCover(new Uint8Array(await res.arrayBuffer()));
-        }
+        out.coverBitmap = await fetchMediaThumbnailStreaming(
+          '/download?path=' + encodeURIComponent(mediaPath),
+          { fetchFn: fn, maxBytes: MAX_PROBE_MEDIA_PREFIX_BYTES }
+        );
       } catch (_) {}
     }
 
@@ -1961,6 +2150,8 @@
     deletePathRecursive,
     downloadRemoteBytes,
     fetchCatalog,
+    readResponsePrefix,
+    fetchMediaThumbnailStreaming,
     probeInstalledStoryOnSd,
     installPreparedStory,
     installCatalogEntry,

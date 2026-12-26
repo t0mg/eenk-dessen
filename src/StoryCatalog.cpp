@@ -27,6 +27,19 @@ constexpr int kCardGap = 12;
 constexpr int kShadowOff = 6;
 constexpr size_t kCatalogBufCap = 65536;
 constexpr size_t kMaxEenkArchiveBytes = 2560u * 1024;
+constexpr const char* kThumbCacheName = "catimg";
+constexpr int kThumbCacheSlots = 24;
+constexpr int kThumbConvertHeight = 148;
+
+inline int32_t readI32LE(const uint8_t* p) {
+  return static_cast<int32_t>(
+      static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+      (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24));
+}
+
+bool hasReadyThumb(const CatalogEntry& e) {
+  return e.thumbSource != CatalogThumbSource::None && !e.thumbPath.empty();
+}
 
 void drawTextClamped(int x, int y, int w, int h, const std::string& s,
                      int font, int align, int flags) {
@@ -130,25 +143,103 @@ std::string storyFolderOrStemKey(const std::string& binPath) {
 
 void markInstalledEntries(std::vector<CatalogEntry>& catalog,
                           const std::vector<StoryEntry>& installed) {
-  std::vector<std::string> instKeys;
-  instKeys.reserve(installed.size() * 2);
+  struct InstInfo {
+    std::string key1;
+    std::string key2;
+    const StoryEntry* entry = nullptr;
+  };
+  std::vector<InstInfo> instInfos;
+  instInfos.reserve(installed.size());
   for (const auto& s : installed) {
-    instKeys.push_back(storyFolderOrStemKey(s.binPath));
+    InstInfo info;
+    info.key1 = storyFolderOrStemKey(s.binPath);
     if (!s.title.empty()) {
-      instKeys.push_back(eenk::folderNameFromTitle(s.title.c_str(), nullptr));
+      info.key2 = eenk::folderNameFromTitle(s.title.c_str(), nullptr);
     }
+    info.entry = &s;
+    instInfos.push_back(std::move(info));
   }
+
   for (auto& c : catalog) {
     c.installed = false;
+    c.thumbSource = CatalogThumbSource::None;
+    c.thumbPath.clear();
+    c.thumbOffset = 0;
+    c.thumbSize = 0;
+    c.thumbW = 0;
+    c.thumbH = 0;
+
     for (const auto& alias : c.aliasFolders) {
-      for (const auto& k : instKeys) {
-        if (alias == k) {
+      for (const auto& info : instInfos) {
+        if (alias == info.key1 || (!info.key2.empty() && alias == info.key2)) {
           c.installed = true;
+          if (info.entry && info.entry->thumbSize > 0 && info.entry->thumbW > 0 &&
+              info.entry->thumbH > 0 && !info.entry->mediaPath.empty()) {
+            c.thumbSource = CatalogThumbSource::LocalMedia;
+            c.thumbPath = info.entry->mediaPath;
+            c.thumbOffset = info.entry->thumbOffset;
+            c.thumbSize = info.entry->thumbSize;
+            c.thumbW = info.entry->thumbW;
+            c.thumbH = info.entry->thumbH;
+          }
           break;
         }
       }
       if (c.installed) break;
     }
+
+    // Check persistent 1-bit BMP LRU cache if no local .media thumbnail was found.
+    if (c.thumbSource == CatalogThumbSource::None && !c.thumbnailUrl.empty()) {
+      char bmpPath[256];
+      const int n = dsn_cache_get(kThumbCacheName, kThumbCacheSlots,
+                                  c.thumbnailUrl.c_str(), bmpPath, static_cast<int>(sizeof(bmpPath)));
+      if (n > 0) {
+        c.thumbSource = CatalogThumbSource::CachedBmp;
+        c.thumbPath.assign(bmpPath, static_cast<size_t>(n));
+      }
+    }
+  }
+}
+
+void drawCatalogThumb(const CatalogEntry& e, int boxX, int boxY, int boxW, int boxH) {
+  if (boxW <= 0 || boxH <= 0) return;
+  dsn_fill(boxX, boxY, boxW, boxH, DSN_WHITE);
+  if (!hasReadyThumb(e)) return;
+
+  if (e.thumbSource == CatalogThumbSource::LocalMedia) {
+    if (e.thumbSize == 0 || e.thumbW == 0 || e.thumbH == 0) return;
+    const int rowBytes = (static_cast<int>(e.thumbW) + 7) / 8;
+    const int expected = rowBytes * static_cast<int>(e.thumbH);
+    if (expected <= 0 || expected > 16384) return;
+    std::vector<uint8_t> pixels(static_cast<size_t>(expected));
+    const int got = dsn_fs_read_at(e.thumbPath.c_str(), static_cast<int>(e.thumbPath.size()),
+                                   e.thumbOffset, pixels.data(), expected);
+    if (got < expected) return;
+
+    const int drawX = boxX - (static_cast<int>(e.thumbW) - boxW) / 2;
+    const int drawY = boxY - (static_cast<int>(e.thumbH) - boxH) / 2;
+    dsn_set_clip(boxX, boxY, boxW, boxH);
+    dsn_bitmap(drawX, drawY, e.thumbW, e.thumbH, pixels.data(), expected,
+               e.thumbW, e.thumbH, DSN_BITMAP_MASK, DSN_BITMAP_CENTER, DSN_BLACK, 0);
+    dsn_set_clip(0, 0, -1, -1);
+    return;
+  }
+
+  if (e.thumbSource == CatalogThumbSource::CachedBmp) {
+    uint8_t hdr[26];
+    const int got = dsn_fs_read_at(e.thumbPath.c_str(), static_cast<int>(e.thumbPath.size()),
+                                   0, hdr, static_cast<int>(sizeof(hdr)));
+    if (got < 26 || hdr[0] != 'B' || hdr[1] != 'M') return;
+    const int bmpW = readI32LE(hdr + 18);
+    const int rawH = readI32LE(hdr + 22);
+    const int bmpH = rawH < 0 ? -rawH : rawH;
+    if (bmpW <= 0 || bmpH <= 0) return;
+
+    const int drawX = boxX - (bmpW - boxW) / 2;
+    const int drawY = boxY - (bmpH - boxH) / 2;
+    dsn_set_clip(boxX, boxY, boxW, boxH);
+    dsn_image_draw(e.thumbPath.c_str(), drawX, drawY);
+    dsn_set_clip(0, 0, -1, -1);
   }
 }
 
@@ -369,6 +460,61 @@ int fetchUrlToPath(const std::string& url, const std::string& destPath) {
   int n = dsn_request_get(req, static_cast<int>(sizeof(req)), url.c_str());
   if (n < 0) return n;
   return dsn_request_save(req, n, destPath.c_str());
+}
+
+// Download a catalog story's JPEG/PNG thumbnail, convert it to a 1-bit BMP in
+// the persistent bounded LRU cache ("catimg"), and remove the temporary image.
+// Returns 0 on success, DSN_ERR_CANCELLED if stopped by Back, or negative error.
+int fetchAndCacheThumb(CatalogEntry& e) {
+  if (hasReadyThumb(e)) return 0;
+  if (e.thumbFailed || e.thumbnailUrl.empty()) return DSN_ERR_IO;
+
+  char bmpPath[256];
+  int cachedLen = dsn_cache_get(kThumbCacheName, kThumbCacheSlots,
+                                e.thumbnailUrl.c_str(), bmpPath, static_cast<int>(sizeof(bmpPath)));
+  if (cachedLen > 0) {
+    e.thumbSource = CatalogThumbSource::CachedBmp;
+    e.thumbPath.assign(bmpPath, static_cast<size_t>(cachedLen));
+    return 0;
+  }
+
+  const bool isPng = endsWithAsciiCI(urlBasename(e.thumbnailUrl), ".png");
+  const std::string tmpPath = appDir() + (isPng ? "/cat_thumb.png" : "/cat_thumb.jpg");
+  dsn_fs_delete(tmpPath.c_str(), static_cast<int>(tmpPath.size()));
+
+  const int frc = fetchUrlToPath(e.thumbnailUrl, tmpPath);
+  if (frc == DSN_ERR_CANCELLED) {
+    dsn_fs_delete(tmpPath.c_str(), static_cast<int>(tmpPath.size()));
+    return DSN_ERR_CANCELLED;
+  }
+  if (frc <= 0) {
+    dsn_fs_delete(tmpPath.c_str(), static_cast<int>(tmpPath.size()));
+    e.thumbFailed = true;
+    return frc < 0 ? frc : DSN_ERR_IO;
+  }
+
+  const int putLen = dsn_cache_put(kThumbCacheName, kThumbCacheSlots,
+                                   e.thumbnailUrl.c_str(), bmpPath, static_cast<int>(sizeof(bmpPath)));
+  if (putLen <= 0) {
+    dsn_fs_delete(tmpPath.c_str(), static_cast<int>(tmpPath.size()));
+    e.thumbFailed = true;
+    return DSN_ERR_IO;
+  }
+
+  const int crc = dsn_image_convert(tmpPath.c_str(), static_cast<int>(tmpPath.size()),
+                                    bmpPath, putLen, kThumbConvertHeight);
+  dsn_fs_delete(tmpPath.c_str(), static_cast<int>(tmpPath.size()));
+  if (crc < 0) {
+    char rmBuf[256];
+    dsn_cache_remove(kThumbCacheName, kThumbCacheSlots,
+                     e.thumbnailUrl.c_str(), rmBuf, static_cast<int>(sizeof(rmBuf)));
+    e.thumbFailed = true;
+    return crc;
+  }
+
+  e.thumbSource = CatalogThumbSource::CachedBmp;
+  e.thumbPath.assign(bmpPath, static_cast<size_t>(putLen));
+  return 0;
 }
 
 void cleanupStaleLowerTier(InstallTier tier, const std::string& folder) {
@@ -664,8 +810,6 @@ void runStoryDetail(const dsn_device_info& dev, CatalogEntry& entry, CatalogResu
   const int contentTop = 8 + barH + 14;
   const int bottomLimit = h - static_cast<int>(dev.hint_height) - 16;
 
-  const auto titleLines = wrapLines(entry.title, contentW, DSN_FONT_BODY, DSN_TEXT_BOLD, 2);
-
   // Build full wrapped description lines with clean paragraph breaks (empty line between paragraphs).
   std::vector<std::string> descLines;
   for (size_t pi = 0; pi < entry.paragraphs.size(); ++pi) {
@@ -686,13 +830,26 @@ void runStoryDetail(const dsn_device_info& dev, CatalogEntry& entry, CatalogResu
   const int lineStep = smallH + 5;
   int scrollTop = 0;
 
-  auto computeDescMetrics = [&](int& outDescTop, int& outVisibleLines) {
-    int y = contentTop;
-    y += static_cast<int>(titleLines.size()) * (bodyH + 2);
-    if (!entry.author.empty()) y += 4 + smallH;
-    y += 8 + smallH;  // status line
-    y += 12;          // separator gap
-    outDescTop = y + 12;
+  constexpr int kDetailThumbInner = kThumbConvertHeight;
+  constexpr int kDetailThumbBorder = 3;
+  constexpr int kDetailThumbBox = kDetailThumbInner + kDetailThumbBorder * 2;  // 154px
+
+  auto headerLayout = [&](bool& outHasThumb, int& outTextX, int& outTextW,
+                          std::vector<std::string>& outTitleLines, int& outRuleY,
+                          int& outDescTop, int& outVisibleLines) {
+    outHasThumb = hasReadyThumb(entry);
+    outTextX = outHasThumb ? (neu::kGutter + kDetailThumbBox + 14) : neu::kGutter;
+    outTextW = std::max(80, (w - neu::kGutter) - outTextX);
+    outTitleLines = wrapLines(entry.title, outTextW, DSN_FONT_BODY, DSN_TEXT_BOLD, 3);
+
+    int textBottom = contentTop + static_cast<int>(outTitleLines.size()) * (bodyH + 2);
+    if (!entry.author.empty()) textBottom += 4 + smallH;
+    textBottom += 8 + smallH;  // status line
+    const int headerBottom = outHasThumb
+                                 ? std::max(contentTop + kDetailThumbBox, textBottom)
+                                 : textBottom;
+    outRuleY = headerBottom + 10;
+    outDescTop = outRuleY + 12;
     const int availDescH = std::max(lineStep, (ctaY - 16) - outDescTop);
     outVisibleLines = std::max(1, availDescH / lineStep);
   };
@@ -700,16 +857,32 @@ void runStoryDetail(const dsn_device_info& dev, CatalogEntry& entry, CatalogResu
   auto draw = [&]() {
     drawCatalogTopBar(dev, "Story Details", "");
 
+    bool showThumb = false;
+    int textX = 0;
+    int textW = 0;
+    std::vector<std::string> titleLines;
+    int ruleY = 0;
+    int descTop = 0;
+    int visLines = 1;
+    headerLayout(showThumb, textX, textW, titleLines, ruleY, descTop, visLines);
+
+    if (showThumb) {
+      neu::drawBox(neu::kGutter, contentTop, kDetailThumbBox, kDetailThumbBox,
+                   kDetailThumbBorder, 0);
+      drawCatalogThumb(entry, neu::kGutter + kDetailThumbBorder,
+                       contentTop + kDetailThumbBorder, kDetailThumbInner, kDetailThumbInner);
+    }
+
     int y = contentTop;
     for (const auto& tl : titleLines) {
-      drawTextClamped(neu::kGutter, y, contentW, bodyH, tl,
+      drawTextClamped(textX, y, textW, bodyH, tl,
                       DSN_FONT_BODY, DSN_ALIGN_LEFT, DSN_TEXT_BOLD);
       y += bodyH + 2;
     }
 
     if (!entry.author.empty()) {
       y += 4;
-      drawTextClamped(neu::kGutter, y, contentW, smallH, "by " + entry.author,
+      drawTextClamped(textX, y, textW, smallH, "by " + entry.author,
                       DSN_FONT_SMALL, DSN_ALIGN_LEFT, 0);
       y += smallH;
     }
@@ -728,20 +901,16 @@ void runStoryDetail(const dsn_device_info& dev, CatalogEntry& entry, CatalogResu
     } else {
       statusLine = "Convert on computer with eenky";
     }
-    drawTextClamped(neu::kGutter, y, contentW, smallH, statusLine,
+    drawTextClamped(textX, y, textW, smallH, statusLine,
                     DSN_FONT_SMALL, DSN_ALIGN_LEFT, DSN_TEXT_BOLD);
-    y += smallH + 10;
 
-    dsn_line(neu::kGutter, y, w - neu::kGutter, y, 2, DSN_BLACK);
+    dsn_line(neu::kGutter, ruleY, w - neu::kGutter, ruleY, 2, DSN_BLACK);
 
-    int descTop = 0;
-    int visLines = 1;
-    computeDescMetrics(descTop, visLines);
     const int maxScroll = std::max(0, static_cast<int>(descLines.size()) - visLines);
     if (scrollTop > maxScroll) scrollTop = maxScroll;
 
     if (scrollTop > 0) {
-      neu::drawUpTriangle(w / 2, y + 4);
+      neu::drawUpTriangle(w / 2, ruleY + 4);
     }
 
     const int endLine = std::min(static_cast<int>(descLines.size()), scrollTop + visLines);
@@ -813,14 +982,24 @@ void runStoryDetail(const dsn_device_info& dev, CatalogEntry& entry, CatalogResu
   };
 
   draw();
+  if (!hasReadyThumb(entry) && !entry.thumbFailed && !entry.thumbnailUrl.empty()) {
+    if (fetchAndCacheThumb(entry) == 0) {
+      draw();
+    }
+  }
   for (;;) {
     const unsigned ev = dsn_wait_event();
     const unsigned type = DSN_EV_TYPE(ev);
     if (type == DSN_EV_BACK) return;
 
+    bool showThumb = false;
+    int textX = 0;
+    int textW = 0;
+    std::vector<std::string> titleLines;
+    int ruleY = 0;
     int descTop = 0;
     int visLines = 1;
-    computeDescMetrics(descTop, visLines);
+    headerLayout(showThumb, textX, textW, titleLines, ruleY, descTop, visLines);
     const int maxScroll = std::max(0, static_cast<int>(descLines.size()) - visLines);
     const int step = std::max(1, visLines - 1);
 
@@ -957,10 +1136,23 @@ CatalogResult runStoryCatalog(const dsn_device_info& dev,
 
       neu::drawBox(cardX, y, cardW, cardH, borderW, isSel ? kShadowOff : 0);
 
-      const int inX = cardX + borderW + 14;
+      const int boxInX = cardX + borderW;
       const int inY = y + borderW;
-      const int inW = cardW - borderW * 2 - 28;
+      const int boxInW = cardW - borderW * 2;
       const int inH = cardH - borderW * 2;
+
+      int textX = boxInX + 14;
+      const bool reserveThumbSlot = hasReadyThumb(e) || (!e.thumbnailUrl.empty() && !e.thumbFailed);
+      if (reserveThumbSlot) {
+        const int thumbW = std::min(inH, boxInW / 2);
+        const int thumbH = inH;
+        drawCatalogThumb(e, boxInX, inY, thumbW, thumbH);
+        dsn_fill(boxInX + thumbW, inY, 2, inH, DSN_BLACK);
+        textX = boxInX + thumbW + 14;
+      }
+
+      const int inW = (boxInX + boxInW - 12) - textX;
+      if (inW <= 24) continue;
       const int lineGap = 2;
       const bool hasAuthor = !e.author.empty();
       const int badgeH = smallH + 6;
@@ -975,14 +1167,14 @@ CatalogResult runStoryCatalog(const dsn_device_info& dev,
       int ty = inY + std::max(6, (inH - blockH) / 2);
 
       for (size_t li = 0; li < titleLines.size(); ++li) {
-        drawTextClamped(inX, ty, inW, bodyH, titleLines[li],
+        drawTextClamped(textX, ty, inW, bodyH, titleLines[li],
                         DSN_FONT_BODY, DSN_ALIGN_LEFT, DSN_TEXT_BOLD);
         ty += bodyH + (li + 1 < titleLines.size() ? lineGap : 0);
       }
 
       if (hasAuthor) {
         ty += 4;
-        drawTextClamped(inX, ty, inW, smallH, e.author, DSN_FONT_SMALL, DSN_ALIGN_LEFT, 0);
+        drawTextClamped(textX, ty, inW, smallH, e.author, DSN_FONT_SMALL, DSN_ALIGN_LEFT, 0);
         ty += smallH;
       }
 
@@ -990,8 +1182,8 @@ CatalogResult runStoryCatalog(const dsn_device_info& dev,
       if (e.installed) {
         const std::string tag = "Installed";
         const int tagW = std::min(inW, measureTextW(tag, DSN_FONT_SMALL, DSN_TEXT_BOLD) + 16);
-        dsn_fill(inX, ty, tagW, badgeH, DSN_BLACK);
-        drawTextClamped(inX + 8, ty, tagW - 16, badgeH, tag,
+        dsn_fill(textX, ty, tagW, badgeH, DSN_BLACK);
+        drawTextClamped(textX + 8, ty, tagW - 16, badgeH, tag,
                         DSN_FONT_SMALL, DSN_ALIGN_CENTER, DSN_TEXT_BOLD | DSN_TEXT_INVERTED);
       } else {
         std::string status;
@@ -1005,7 +1197,7 @@ CatalogResult runStoryCatalog(const dsn_device_info& dev,
         } else {
           status = "Convert with eenky";
         }
-        drawTextClamped(inX, ty, inW, badgeH, status, DSN_FONT_SMALL, DSN_ALIGN_LEFT, 0);
+        drawTextClamped(textX, ty, inW, badgeH, status, DSN_FONT_SMALL, DSN_ALIGN_LEFT, 0);
       }
     }
 
@@ -1018,7 +1210,26 @@ CatalogResult runStoryCatalog(const dsn_device_info& dev,
     dsn_refresh();
   };
 
+  auto loadVisiblePageThumbs = [&]() {
+    const int count = static_cast<int>(entries.size());
+    const int endIdx = std::min(count, pageOffset + perPage);
+    for (int i = pageOffset; i < endIdx; ++i) {
+      CatalogEntry& e = entries[static_cast<size_t>(i)];
+      if (hasReadyThumb(e) || e.thumbFailed || e.thumbnailUrl.empty()) continue;
+      const int rc = fetchAndCacheThumb(e);
+      if (rc == DSN_ERR_CANCELLED) {
+        // Leave pending DSN_EV_BACK for the main loop; redraw is held off-screen.
+        drawList();
+        return;
+      }
+      if (rc == 0) {
+        drawList();
+      }
+    }
+  };
+
   drawList();
+  loadVisiblePageThumbs();
   for (;;) {
     const unsigned ev = dsn_wait_event();
     const unsigned type = DSN_EV_TYPE(ev);
@@ -1026,25 +1237,30 @@ CatalogResult runStoryCatalog(const dsn_device_info& dev,
 
     if (type == DSN_EV_BACK) return result;
 
+    const int prevPageOffset = pageOffset;
     if (type == DSN_EV_PREV && selected > 0) {
       --selected;
       if (selected < pageOffset) pageOffset = (selected / perPage) * perPage;
       drawList();
+      if (pageOffset != prevPageOffset) loadVisiblePageThumbs();
     } else if (type == DSN_EV_NEXT && selected + 1 < count) {
       ++selected;
       if (selected >= pageOffset + perPage) pageOffset = (selected / perPage) * perPage;
       drawList();
+      if (pageOffset != prevPageOffset) loadVisiblePageThumbs();
     } else if (type == DSN_EV_SWIPE_DOWN || type == DSN_EV_SWIPE_RIGHT) {
       if (pageOffset > 0) {
         pageOffset = std::max(0, pageOffset - perPage);
         selected = pageOffset;
         drawList();
+        loadVisiblePageThumbs();
       }
     } else if (type == DSN_EV_SWIPE_UP || type == DSN_EV_SWIPE_LEFT) {
       if (pageOffset + perPage < count) {
         pageOffset += perPage;
         selected = pageOffset;
         drawList();
+        loadVisiblePageThumbs();
       }
     } else if (type == DSN_EV_CONFIRM) {
       runStoryDetail(dev, entries[static_cast<size_t>(selected)], result);
@@ -1056,12 +1272,14 @@ CatalogResult runStoryCatalog(const dsn_device_info& dev,
         pageOffset = std::max(0, pageOffset - perPage);
         selected = pageOffset;
         drawList();
+        loadVisiblePageThumbs();
         continue;
       }
       if (pageOffset + perPage < count && ty >= bottomLimit) {
         pageOffset += perPage;
         selected = pageOffset;
         drawList();
+        loadVisiblePageThumbs();
         continue;
       }
       const int endIdx = std::min(count, pageOffset + perPage);

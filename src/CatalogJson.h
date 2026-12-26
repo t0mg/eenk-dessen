@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -13,6 +14,12 @@ enum class CatalogInstallType {
   Files,        // Loose hosted files (.bin, .media, .epdfont)
   EenkPackage,  // Hosted .eenk ZIP archive
   ExternalOnly, // Showcase / local eenky Story Converter only
+};
+
+enum class CatalogThumbSource {
+  None,
+  LocalMedia,
+  CachedBmp,
 };
 
 struct CatalogEntry {
@@ -29,6 +36,15 @@ struct CatalogEntry {
   std::string expectedFolder;
   std::vector<std::string> aliasFolders;
   bool installed = false;
+
+  // On-device 1-bit thumbnail (either local .media @thumbnail or dsn_image_convert BMP cache)
+  CatalogThumbSource thumbSource = CatalogThumbSource::None;
+  std::string thumbPath;
+  uint32_t thumbOffset = 0;
+  uint32_t thumbSize = 0;
+  uint16_t thumbW = 0;
+  uint16_t thumbH = 0;
+  bool thumbFailed = false;
 };
 
 // Parse eenk's catalog.json into structured CatalogEntry records in catalog order.

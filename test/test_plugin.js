@@ -366,6 +366,93 @@ async function run() {
   assert.strictEqual(probed.coverBitmap.width, 16);
   assert.strictEqual(probed.coverBitmap.height, 4);
 
+  // 7b. Streaming early-abort tests (must NOT download full 512KB .bin or 512KB .media)
+  function makeChunkedStreamFetch(fullBytes, chunkSize = 4096) {
+    let bytesServed = 0;
+    let aborted = false;
+    const fetchFn = async (_url, init = {}) => {
+      if (init.signal) {
+        init.signal.addEventListener('abort', () => {
+          aborted = true;
+        });
+      }
+      let off = 0;
+      const body = new ReadableStream({
+        pull(controller) {
+          if (aborted || off >= fullBytes.length) {
+            controller.close();
+            return;
+          }
+          const end = Math.min(fullBytes.length, off + chunkSize);
+          const chunk = fullBytes.slice(off, end);
+          off = end;
+          bytesServed += chunk.length;
+          controller.enqueue(chunk);
+        },
+        cancel() {
+          aborted = true;
+        },
+      });
+      return { ok: true, status: 200, body };
+    };
+    return { fetchFn, stats: () => ({ bytesServed, aborted }) };
+  }
+
+  // 7b-1: 512 KB .bin -> aborts after reading first 4 KB chunk for 128-byte header
+  const hugeBin = new Uint8Array(512 * 1024);
+  hugeBin.set(synBin, 0);
+  const binStream = makeChunkedStreamFetch(hugeBin, 4096);
+  const binPrefix = await plugin.readResponsePrefix('/download?path=/stories/big/story.bin', 128, binStream.fetchFn);
+  assert.strictEqual(plugin.parseStoryMetadata(binPrefix).title, 'Panique à Mandonez');
+  assert.strictEqual(binStream.stats().aborted, true, '.bin stream must abort early');
+  assert.ok(binStream.stats().bytesServed <= 8192, 'expected <= 8KB transferred, got ' + binStream.stats().bytesServed);
+
+  // 7b-2: 600 KB .media with @thumbnail at start and big 500 KB illustration after -> aborts right after @thumbnail!
+  const bigIllus = new Uint8Array(500 * 1024).fill(0x55);
+  const bigMediaThumbFirst = makeEnkmMedia([
+    { name: '@thumbnail', width: 16, height: 4, data: thumbPixels },
+    { name: 'chapter1.png', width: 400, height: 1000, data: bigIllus },
+  ]);
+  const mediaStream1 = makeChunkedStreamFetch(bigMediaThumbFirst, 4096);
+  const gotThumb1 = await plugin.fetchMediaThumbnailStreaming('/download?path=/stories/big/story.media', {
+    fetchFn: mediaStream1.fetchFn,
+  });
+  assert.deepStrictEqual(gotThumb1.data, thumbPixels);
+  assert.strictEqual(mediaStream1.stats().aborted, true, '.media stream must abort right after @thumbnail');
+  assert.ok(
+    mediaStream1.stats().bytesServed <= 8192,
+    'expected <= 8KB transferred, got ' + mediaStream1.stats().bytesServed
+  );
+
+  // 7b-3: 600 KB .media with @cover near start and @thumbnail past 500 KB -> picks @cover and aborts early!
+  const bigMediaCoverFirst = makeEnkmMedia([
+    { name: '@cover', width: 16, height: 16, data: coverPixels },
+    { name: 'chapter1.png', width: 400, height: 1000, data: bigIllus },
+    { name: '@thumbnail', width: 16, height: 4, data: thumbPixels },
+  ]);
+  const mediaStream2 = makeChunkedStreamFetch(bigMediaCoverFirst, 4096);
+  const gotCover2 = await plugin.fetchMediaThumbnailStreaming('/download?path=/stories/big/story.media', {
+    fetchFn: mediaStream2.fetchFn,
+    maxBytes: 100 * 1024,
+  });
+  assert.deepStrictEqual(gotCover2.data, coverPixels);
+  assert.strictEqual(mediaStream2.stats().aborted, true);
+  assert.ok(mediaStream2.stats().bytesServed <= 8192);
+
+  // 7b-4: 600 KB .media where both images are past maxBytes -> aborts right after reading directory header!
+  const bigMediaLate = makeEnkmMedia([
+    { name: 'chapter1.png', width: 400, height: 1000, data: bigIllus },
+    { name: '@thumbnail', width: 16, height: 4, data: thumbPixels },
+  ]);
+  const mediaStream3 = makeChunkedStreamFetch(bigMediaLate, 4096);
+  const gotLate = await plugin.fetchMediaThumbnailStreaming('/download?path=/stories/big/story.media', {
+    fetchFn: mediaStream3.fetchFn,
+    maxBytes: 100 * 1024,
+  });
+  assert.strictEqual(gotLate, null);
+  assert.strictEqual(mediaStream3.stats().aborted, true);
+  assert.ok(mediaStream3.stats().bytesServed <= 8192);
+
   // 8. CrossPoint HTTP install flow (mkdir name+path, upload ?path=&overwrite=1)
   const uploadedFiles = {};
   const mockFetch = async (url, init = {}) => {

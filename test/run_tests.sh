@@ -240,6 +240,12 @@ if [[ -f "$ROOT/../eenk/docs/catalog.json" && -f "$STAGING/stories/the_intercept
            "$NET_STG/blog.smwhr.net/share/mandonez"
   cp "$ROOT/../eenk/docs/catalog.json" "$NET_STG/t0mg.github.io/eenk/catalog.json"
   cp "$STAGING/stories/the_intercept"/* "$NET_STG/t0mg.github.io/eenk/assets/stories/the_intercept/"
+  for ts in psyphon the_intercept love let_that_sink_in row_row_row panique_a_mandonez; do
+    if [[ -f "$STORY_SRC/$ts/thumbnail.jpg" ]]; then
+      mkdir -p "$NET_STG/t0mg.github.io/eenk/assets/stories/$ts"
+      cp "$STORY_SRC/$ts/thumbnail.jpg" "$NET_STG/t0mg.github.io/eenk/assets/stories/$ts/thumbnail.jpg"
+    fi
+  done
 
   # Build a real DEFLATE .eenk package fixture containing valid eenk .bin + .media
   python3 - "$STAGING/stories/the_intercept/story.bin" \
@@ -267,10 +273,12 @@ PY
   echo "$empty_snap_out" | grep -q "No stories yet" || { echo "FAIL: missing empty library heading"; exit 1; }
   echo "$empty_snap_out" | grep -q "Browse Story Catalog" || { echo "FAIL: missing empty library Catalog CTA"; exit 1; }
 
-  # Snapshot catalog list screen
+  # Snapshot catalog list screen (also downloads & caches 1-bit BMP thumbnails for page 1)
   printf "c" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
     DESSEN_FS_ROOT="$CAT_EMPTY" DESSEN_NET_ROOT="$NET_STG" \
     DESSEN_SNAPSHOT="$ROOT/build/test_catalog_list.png" "$RUNNER" "$APP" >/dev/null
+  [[ -f "$CAT_EMPTY/app/cache-catimg.index" ]] || { echo "FAIL: catalog thumbnail LRU cache index not created"; exit 1; }
+  [[ ! -f "$CAT_EMPTY/app/cat_thumb.jpg" ]] || { echo "FAIL: temporary cat_thumb.jpg was not deleted"; exit 1; }
 
   # Install The Intercept from empty CTA -> falls back to appDir/the_intercept.{bin,media} + SpecialElite.epdfont
   cat_out="$(printf "cnnc""ccbbb" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
