@@ -53,8 +53,8 @@ bool runSettingsModal(const dsn_device_info& dev, AppSettings& settings,
   const int rowH = std::max(54, bodyH + 22);
   const int baseW = std::min(static_cast<int>(dev.width) - neu::kGutter * 2 - neu::kModalShadow, 400);
 
+  const AppSettings initial = settings;
   int sel = 0;
-  bool changed = false;
   neu::ModalRect modal{};
 
   auto drawModal = [&]() {
@@ -129,11 +129,25 @@ bool runSettingsModal(const dsn_device_info& dev, AppSettings& settings,
     dsn_refresh();
   };
 
+  auto finish = [&]() -> bool {
+    const bool modified =
+        settings.customFonts != initial.customFonts ||
+        settings.defaultFont != initial.defaultFont ||
+        settings.fontSize != initial.fontSize;
+    if (!modified) return false;
+    settings.save();
+    if (onApply) {
+      drawApplying();
+      onApply();
+    }
+    return true;
+  };
+
   drawModal();
   for (;;) {
     const unsigned ev = dsn_wait_event();
     const unsigned type = DSN_EV_TYPE(ev);
-    if (type == DSN_EV_BACK) return changed;
+    if (type == DSN_EV_BACK) return finish();
 
     if (type == DSN_EV_PREV && sel > 0) {
       --sel;
@@ -147,7 +161,7 @@ bool runSettingsModal(const dsn_device_info& dev, AppSettings& settings,
         const int tx = static_cast<int>(DSN_EV_X(ev));
         const int ty = static_cast<int>(DSN_EV_Y(ev));
         if (!modal.contains(tx, ty)) {
-          return changed;  // Tapping halftoned backdrop dismisses modal
+          return finish();  // Tapping halftoned backdrop exits and applies changes
         }
         pick = -1;
         for (size_t i = 0; i < ids.size(); ++i) {
@@ -193,14 +207,6 @@ bool runSettingsModal(const dsn_device_info& dev, AppSettings& settings,
           }
           break;
         }
-      }
-      settings.save();
-      changed = true;
-
-      if (onApply) {
-        drawApplying();
-        onApply();
-        return true;  // Auto-dismiss modal so user immediately sees the new font
       }
       drawModal();
     }

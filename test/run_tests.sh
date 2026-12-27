@@ -207,14 +207,17 @@ if [[ -f "$STAGING/stories/love/story.bin" ]]; then
   fi
 
   # 9b. Open Love (font='serif-small', default_font=serif) -> long-press Confirm (C) opens STORY MENU
-  #     -> Restart Story (n) -> Settings (n) -> Confirm (c) -> toggle Use story font No (c)
-  #     -> shows "Loading font...", auto-dismisses modal, live-switches to 'serif'!
+  #     -> Restart Story (n) -> Settings (n) -> Confirm (c) -> toggle Use story font No (c),
+  #     then rotate Default font Serif -> Sans -> Serif (n c c) without being kicked out ->
+  #     Back (b) exits Settings, shows "Loading font...", persists, live-switches to 'serif',
+  #     and dismisses the Story Menu!
   rm -f "$SET_STG/app/eenk.log"
-  out="$(printf "cCnncc" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
+  out="$(printf "cCnnccnccb" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
     DESSEN_TRACE=detail DESSEN_FS_ROOT="$SET_STG" "$RUNNER" "$APP")"
   echo "$out" | grep -q "STORY MENU" || { echo "FAIL: missing centered STORY MENU title"; exit 1; }
   echo "$out" | grep -q "SETTINGS" || { echo "FAIL: missing SETTINGS modal"; exit 1; }
-  echo "$out" | grep -q "Loading font\.\.\." || { echo "FAIL: missing 'Loading font...' message on font switch"; exit 1; }
+  echo "$out" | grep -q "Sans" || { echo "FAIL: could not rotate Default font inside Settings without leaving modal"; exit 1; }
+  echo "$out" | grep -q "Loading font\.\.\." || { echo "FAIL: missing 'Loading font...' message on exiting Settings"; exit 1; }
   echo "$out" | grep -q "CHRG 72%" || { echo "FAIL: missing battery widget in Story Menu top bar"; exit 1; }
   # Halftone backdrop must be drawn exactly once per modal session (24 strips of <=32px below top status bar)
   ht_count="$(echo "$out" | grep -c "bitmap 0,.* 480x.* m0 c1" || true)"
@@ -226,17 +229,27 @@ if [[ -f "$STAGING/stories/love/story.bin" ]]; then
   grep -q "custom_fonts=0" "$SET_STG/app/settings.ini" || { echo "FAIL: custom_fonts=0 not persisted"; exit 1; }
   grep -q "default_font=serif" "$SET_STG/app/settings.ini" || { echo "FAIL: default_font=serif not persisted"; exit 1; }
   grep -q "font=serif-small" "$SET_STG/app/eenk.log" || { echo "FAIL: Love did not load bundled serif-small"; exit 1; }
-  grep -q "font=serif " "$SET_STG/app/eenk.log" || { echo "FAIL: toggling settings did not live-switch to serif"; exit 1; }
+  grep -q "font=serif " "$SET_STG/app/eenk.log" || { echo "FAIL: exiting settings did not live-switch to serif"; exit 1; }
+
+  # 9b2. Toggling an option and rotating back to its initial value before exiting
+  #      Settings must NOT trigger a font reload ("Loading font...").
+  rm -f "$SET_STG/app/eenk.log" "$SET_STG/app/active_story"
+  noop_out="$(printf "cCnncccb" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
+    DESSEN_TRACE=detail DESSEN_FS_ROOT="$SET_STG" "$RUNNER" "$APP")"
+  if echo "$noop_out" | grep -q "Loading font\.\.\."; then
+    echo "FAIL: no-op toggle round-trip in Settings should not trigger font reload"
+    exit 1
+  fi
 
   # 9c. Font size setting:
   #     - With custom_fonts=0, default_font=serif, toggling Font size (Medium -> Small)
-  #       persists font_size=small and live-loads bundled serif-small!
+  #       and exiting Settings persists font_size=small and live-loads bundled serif-small!
   #     - With custom_fonts=0, default_font=sans, font_size=large renders narrative
   #       using DSN_FONT_TITLE (f2), and font_size=small renders using DSN_FONT_SMALL (f0).
   printf "custom_fonts=0\ndefault_font=serif\nfont_size=medium\n" > "$SET_STG/app/settings.ini"
   rm -f "$SET_STG/app/eenk.log" "$SET_STG/app/active_story"
-  # Open Love -> Story Menu (C) -> Settings (nn c) -> Font size row (nn) -> toggle Medium->Small (c)
-  printf "cCnncnnc" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
+  # Open Love -> Story Menu (C) -> Settings (nn c) -> Font size row (nn) -> toggle Medium->Small (c) -> Back (b)
+  printf "cCnncnncb" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
     DESSEN_FS_ROOT="$SET_STG" "$RUNNER" "$APP" >/dev/null
   grep -q "font_size=small" "$SET_STG/app/settings.ini" || { echo "FAIL: font_size=small not persisted for Serif"; exit 1; }
   grep -q "font=serif-small" "$SET_STG/app/eenk.log" || { echo "FAIL: Serif Small did not load serif-small"; exit 1; }

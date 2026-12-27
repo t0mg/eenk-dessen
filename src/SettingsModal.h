@@ -11,12 +11,12 @@ extern "C" {
 
 namespace eenk_dsn {
 
-// Run the centered halftoned Settings modal. Persists any changes to
-// <appDir>/settings.ini and returns true if any setting was modified.
-// When `onApply` is non-null (e.g. inside StoryPlayer), toggling a font
-// setting immediately displays a "Loading font..." status message inside the
-// modal, runs `onApply()`, and auto-dismisses so the updated story is visible
-// right away.
+// Run the centered halftoned Settings modal. Users can freely rotate through
+// all options while the modal stays open. On exit (Back or backdrop tap), any
+// net changes are persisted to <appDir>/settings.ini; when `onApply` is
+// non-null (e.g. inside StoryPlayer), a "Loading font..." message is shown
+// inside the modal while `onApply()` runs, and true is returned so the caller
+// can dismiss the parent menu and show the updated story right away.
 bool runSettingsModal(const dsn_device_info& dev, AppSettings& settings,
                       neu::ModalBounds& bounds,
                       const std::function<void()>& onApply = nullptr);
