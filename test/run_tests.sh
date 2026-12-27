@@ -195,6 +195,7 @@ if [[ -f "$STAGING/stories/love/story.bin" ]]; then
   echo "$lib_out" | grep -q "https://t0mg.github.io/eenk/" || { echo "FAIL: missing eenk URL in Help"; exit 1; }
   echo "$lib_out" | grep -q "src 29x29" || { echo "FAIL: missing 29x29 QR code bitmap in Help"; exit 1; }
   echo "$lib_out" | grep -q "Use story font" || { echo "FAIL: missing 'Use story font' setting"; exit 1; }
+  echo "$lib_out" | grep -q "Font size" || { echo "FAIL: missing 'Font size' setting"; exit 1; }
   echo "$lib_out" | grep -q "CHRG 72%" || { echo "FAIL: missing battery widget in Library Menu top bar"; exit 1; }
 
   # Verify Library main screen does NOT show battery widget on its top bar
@@ -226,6 +227,32 @@ if [[ -f "$STAGING/stories/love/story.bin" ]]; then
   grep -q "default_font=serif" "$SET_STG/app/settings.ini" || { echo "FAIL: default_font=serif not persisted"; exit 1; }
   grep -q "font=serif-small" "$SET_STG/app/eenk.log" || { echo "FAIL: Love did not load bundled serif-small"; exit 1; }
   grep -q "font=serif " "$SET_STG/app/eenk.log" || { echo "FAIL: toggling settings did not live-switch to serif"; exit 1; }
+
+  # 9c. Font size setting:
+  #     - With custom_fonts=0, default_font=serif, toggling Font size (Medium -> Small)
+  #       persists font_size=small and live-loads bundled serif-small!
+  #     - With custom_fonts=0, default_font=sans, font_size=large renders narrative
+  #       using DSN_FONT_TITLE (f2), and font_size=small renders using DSN_FONT_SMALL (f0).
+  printf "custom_fonts=0\ndefault_font=serif\nfont_size=medium\n" > "$SET_STG/app/settings.ini"
+  rm -f "$SET_STG/app/eenk.log" "$SET_STG/app/active_story"
+  # Open Love -> Story Menu (C) -> Settings (nn c) -> Font size row (nn) -> toggle Medium->Small (c)
+  printf "cCnncnnc" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
+    DESSEN_FS_ROOT="$SET_STG" "$RUNNER" "$APP" >/dev/null
+  grep -q "font_size=small" "$SET_STG/app/settings.ini" || { echo "FAIL: font_size=small not persisted for Serif"; exit 1; }
+  grep -q "font=serif-small" "$SET_STG/app/eenk.log" || { echo "FAIL: Serif Small did not load serif-small"; exit 1; }
+
+  # Native Sans Large (f2 = DSN_FONT_TITLE) and Small (f0 = DSN_FONT_SMALL)
+  printf "custom_fonts=0\ndefault_font=sans\nfont_size=large\n" > "$SET_STG/app/settings.ini"
+  rm -f "$SET_STG/app/active_story"
+  sans_lg="$(printf "cb" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
+    DESSEN_TRACE=detail DESSEN_FS_ROOT="$SET_STG" "$RUNNER" "$APP")"
+  echo "$sans_lg" | grep -q " f2 left c4 m1 | " || { echo "FAIL: Sans Large did not render with DSN_FONT_TITLE (f2)"; exit 1; }
+
+  printf "custom_fonts=0\ndefault_font=sans\nfont_size=small\n" > "$SET_STG/app/settings.ini"
+  rm -f "$SET_STG/app/active_story"
+  sans_sm="$(printf "cb" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
+    DESSEN_TRACE=detail DESSEN_FS_ROOT="$SET_STG" "$RUNNER" "$APP")"
+  echo "$sans_sm" | grep -q " f0 left c4 m1 | " || { echo "FAIL: Sans Small did not render with DSN_FONT_SMALL (f0)"; exit 1; }
   echo "  PASS"
 fi
 
@@ -376,6 +403,7 @@ if [[ -f "$STAGING/stories/love/story.bin" ]]; then
   echo "$fr_ui_out" | grep -q "À PROPOS & AIDE" || { echo "FAIL: UTF-8 uppercase failed for À PROPOS & AIDE"; exit 1; }
   echo "$fr_ui_out" | grep -q "PARAMÈTRES" || { echo "FAIL: UTF-8 uppercase failed for PARAMÈTRES"; exit 1; }
   echo "$fr_ui_out" | grep -q "Police de l'histoire" || { echo "FAIL: missing French Use story font label"; exit 1; }
+  echo "$fr_ui_out" | grep -q "Taille du texte" || { echo "FAIL: missing French Font size label"; exit 1; }
   echo "$fr_ui_out" | grep -q "CHG 72%" || { echo "FAIL: missing French battery label"; exit 1; }
   echo "$fr_ui_out" | grep -q "Reprendre l'histoire" || { echo "FAIL: missing French Story Menu Resume"; exit 1; }
   echo "$fr_ui_out" | grep -q "Retour à la bibliothèque" || { echo "FAIL: missing French Back to Library"; exit 1; }

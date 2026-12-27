@@ -60,10 +60,15 @@ constexpr Entry kEntries[] = {
     {StrId::SET_TITLE, "Paramètres"},
     {StrId::SET_USE_STORY_FONT, "Police de l'histoire"},
     {StrId::SET_DEFAULT_FONT, "Police par défaut"},
+    {StrId::SET_FONT_SIZE, "Taille du texte"},
     {StrId::SET_YES, "Oui"},
     {StrId::SET_NO, "Non"},
+    {StrId::SET_FONT_READER, "Lecteur"},
     {StrId::SET_FONT_SANS, "Sans"},
     {StrId::SET_FONT_SERIF, "Serif"},
+    {StrId::SET_SIZE_SMALL, "Petite"},
+    {StrId::SET_SIZE_MEDIUM, "Moyenne"},
+    {StrId::SET_SIZE_LARGE, "Grande"},
     {StrId::SET_LOADING_FONT, "Chargement de la police..."},
 
     // ── À propos & aide ───────────────────────────────────────────────────────

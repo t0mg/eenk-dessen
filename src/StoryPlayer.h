@@ -125,8 +125,10 @@ class StoryPlayer {
   // only wraps newly added paragraphs instead of re-wrapping the whole history.
   std::deque<std::vector<std::vector<eenk::StyledRun>>> _wrappedHistory;
   int _wrapCacheWidth = 0;
-  // Lazy true-advanceX single-char width cache for native DSN_FONT_BODY ASCII 0x20..0x7E
+  // Lazy true-advanceX single-char width cache for native `_nativeStoryFont` ASCII 0x20..0x7E
   // measured via measure("|c|") - measure("||") to match EpdFont::getTextDimensions().
+  int _nativeStoryFont = DSN_FONT_BODY;
+  bool _nativeStoryItalic = false;
   mutable int16_t _nativeCharW[96] = {};
   mutable int16_t _nativePipePipeW = -1;
   mutable bool _nativeCharCacheInit = false;

@@ -245,7 +245,7 @@ const EpdFontFace::Glyph* EpdFontFace::findGlyph(uint32_t cp) const {
 
 bool EpdFontFamilyBlitter::loadFamily(const char* storyDir, const char* fontStem,
                                       bool customFonts, DefaultFont defaultFont,
-                                      uint8_t twoBitThreshold) {
+                                      FontSize fontSize, uint8_t twoBitThreshold) {
   unload();
 
   const std::string appFontsDir = appDir() + "/fonts/";
@@ -255,7 +255,7 @@ bool EpdFontFamilyBlitter::loadFamily(const char* storyDir, const char* fontStem
   if (customFonts && fontStem && fontStem[0]) {
     const std::string lower = asciiLower(fontStem);
     if (lower == "sans" || lower == "sans-medium" || lower == "sans-small") {
-      // Built-in eenk sans token -> use CrossPoint's native system sans font.
+      // Built-in eenk sans token -> use CrossPoint's native font.
       return false;
     }
 
@@ -288,10 +288,19 @@ bool EpdFontFamilyBlitter::loadFamily(const char* storyDir, const char* fontStem
   // Fallback when story has no font hint, customFonts is disabled, or the custom
   // font could not be located on SD.
   if (defaultFont == DefaultFont::Serif) {
+    if (fontSize == FontSize::Small) {
+      candidateBases.push_back("/fonts/serif-small");
+      candidateBases.push_back(appFontsDir + "serif-small");
+      if (variantFallbackStem.empty()) variantFallbackStem = "serif-small";
+    } else if (fontSize == FontSize::Large) {
+      candidateBases.push_back("/fonts/serif-large");
+      candidateBases.push_back(appFontsDir + "serif-large");
+      if (variantFallbackStem.empty()) variantFallbackStem = "serif-large";
+    }
     candidateBases.push_back("/fonts/serif");
     candidateBases.push_back(appFontsDir + "serif");
     if (variantFallbackStem.empty()) variantFallbackStem = "serif";
-  } else {
+  } else if (defaultFont == DefaultFont::Sans && fontSize == FontSize::Medium) {
     candidateBases.push_back(appDir() + "/default");
   }
 

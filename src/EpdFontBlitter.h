@@ -91,12 +91,13 @@ class EpdFontFamilyBlitter {
   //       * built-in "serif" / "serif-medium" / "serif-small" -> <storyDir> -> /fonts/ -> <appDir>/fonts/
   //       * custom stem -> <storyDir>/<stem> -> /fonts/<stem> -> <appDir>/fonts/<stem>
   //   - Fallback (no story font, or `customFonts` is false):
-  //       * DefaultFont::Serif -> /fonts/serif -> <appDir>/fonts/serif
-  //       * DefaultFont::Sans  -> <appDir>/default.epdfont (if present) else native font
+  //       * DefaultFont::Serif  -> serif-small / serif / serif-large per `fontSize`
+  //       * DefaultFont::Reader -> native CrossPoint reader font (returns false)
+  //       * DefaultFont::Sans   -> <appDir>/default.epdfont (medium only, if present) else native
   // Returns true if at least a Regular face was loaded.
   bool loadFamily(const char* storyDir, const char* fontStem,
-                  bool customFonts = true, DefaultFont defaultFont = DefaultFont::Sans,
-                  uint8_t twoBitThreshold = 2);
+                  bool customFonts = true, DefaultFont defaultFont = DefaultFont::Reader,
+                  FontSize fontSize = FontSize::Medium, uint8_t twoBitThreshold = 2);
   void unload();
 
   bool isLoaded() const { return _faces[0].isLoaded(); }

@@ -36,7 +36,7 @@ This document covers the architecture, hardware requirements, build system, test
 ### Custom `.epdfont` Rich-Text Blitter (`src/EpdFontBlitter.cpp`)
 
 - Resolves per-story `.epdfont` families (`regular`, `-bold`, `-italic`, `-bolditalic`) from the story directory, `/fonts/`, or `<appDir>/fonts/`.
-- Ships bundled **Literata** serif families (`serif`, `serif-small` in regular, bold, and italic) alongside CrossPoint's native UI font, with automatic synthetic bold/italic fallbacks.
+- Ships bundled **Literata** serif families (`serif`, `serif-small` in regular, bold, and italic) alongside CrossPoint's native UI font (`Small` / `Medium` / `Large`) and automatic support for CrossPoint's configured reader font (`DSN_FONT_READER` + `DSN_TEXT_ITALIC`) once supported by the host firmware, with synthetic bold/italic fallbacks.
 - Pre-unpacks 2-bit antialiased glyphs into row-aligned 1-bit bitmaps at load time and composites whole lines into a compact strip buffer blitted via a single `dsn_bitmap()` call per line.
 - Dims previous turns using a 1-bit halftone mask without horizontal separator clutter on custom fonts.
 
@@ -159,7 +159,7 @@ After UI changes, run `make screenshots` and check `git diff docs/screenshots/` 
 ├── src/
 │   ├── i18n/                   # Runtime EN/FR UI string tables (dsn_locale(), constexpr checks)
 │   ├── runtime/                # app.ld, crt0.S, freestanding C++/_sbrk/newlib shims
-│   ├── AppSettings.cpp/.h      # Persistent settings.ini (Use story font, Default font)
+│   ├── AppSettings.cpp/.h      # Persistent settings.ini (Use story font, Default font, Font size)
 │   ├── CatalogJson.cpp/.h      # Freestanding RFC 8259 catalog.json parser + HTML cleaner
 │   ├── DessenFs.cpp/.h         # EenkIo IReader / FileSystemOps over dsn_fs_*
 │   ├── EenkQr.h                # Pre-generated 29x29 QR code bitmap (https://t0mg.github.io/eenk/)

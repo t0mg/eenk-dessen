@@ -55,10 +55,15 @@ constexpr Entry kEntries[] = {
     {StrId::SET_TITLE, "Settings"},
     {StrId::SET_USE_STORY_FONT, "Use story font"},
     {StrId::SET_DEFAULT_FONT, "Default font"},
+    {StrId::SET_FONT_SIZE, "Font size"},
     {StrId::SET_YES, "Yes"},
     {StrId::SET_NO, "No"},
+    {StrId::SET_FONT_READER, "Reader"},
     {StrId::SET_FONT_SANS, "Sans"},
     {StrId::SET_FONT_SERIF, "Serif"},
+    {StrId::SET_SIZE_SMALL, "Small"},
+    {StrId::SET_SIZE_MEDIUM, "Medium"},
+    {StrId::SET_SIZE_LARGE, "Large"},
     {StrId::SET_LOADING_FONT, "Loading font..."},
 
     // ── About & Help modal ────────────────────────────────────────────────────

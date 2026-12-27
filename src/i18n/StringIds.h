@@ -56,10 +56,15 @@ namespace eenk_dsn {
   X(SET_TITLE) \
   X(SET_USE_STORY_FONT) \
   X(SET_DEFAULT_FONT) \
+  X(SET_FONT_SIZE) \
   X(SET_YES) \
   X(SET_NO) \
+  X(SET_FONT_READER) \
   X(SET_FONT_SANS) \
   X(SET_FONT_SERIF) \
+  X(SET_SIZE_SMALL) \
+  X(SET_SIZE_MEDIUM) \
+  X(SET_SIZE_LARGE) \
   X(SET_LOADING_FONT) \
   /* About & Help modal */ \
   X(HELP_TITLE) \
