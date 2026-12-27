@@ -41,9 +41,18 @@ class EpdFontFace {
   // multi-face Unicode fonts (e.g. Literata, 897 glyphs/face) load in ~0.2s.
   // `twoBitThreshold`: minimum raw 2-bit ink level (1..3) treated as black.
   bool load(const char* path, uint8_t twoBitThreshold = 2);
+
+  // Load a single style section from a CrossPoint .cpfont v4 file in streaming
+  // mode: preloads intervals + printable ASCII (0x20..0x7E) in 2-3 batched SD
+  // reads and faults non-ASCII glyphs on demand via dsn_fs_read_at().
+  bool loadCpfontStyle(const char* path, bool is2Bit, uint8_t twoBitThreshold,
+                       uint8_t advanceY, int16_t ascender, int16_t descender,
+                       uint32_t intervalCount, uint32_t glyphCount,
+                       uint32_t intervalsFileOff, uint32_t glyphsFileOff,
+                       uint32_t bitmapFileOff);
   void unload();
 
-  bool isLoaded() const { return !_glyphs.empty(); }
+  bool isLoaded() const { return !_glyphs.empty() || (_streaming && !_intervals.empty()); }
   int advanceY() const { return _advanceY; }
   int ascender() const { return _ascender; }
   int descender() const { return _descender; }
@@ -56,20 +65,34 @@ class EpdFontFace {
   const uint8_t* glyphBitmap(const Glyph& g) const;
   size_t memoryBytes() const {
     return _intervals.size() * sizeof(Interval) + _glyphs.size() * sizeof(Glyph) +
-           _rawBitmap.size() + _bitmap1b.size();
+           _rawBitmap.size() + _bitmap1b.size() + _streamCache.size() * sizeof(StreamEntry);
   }
 
  private:
+  struct StreamEntry {
+    uint32_t globalIdx = 0;
+    int32_t localIdx = -1;
+  };
+
+  const uint8_t* unpackGlyphBitmap(const uint8_t* src, uint32_t maxSrcBytes,
+                                   const Glyph& g) const;
+
   static constexpr int kAsciiMin = 0x20;
   static constexpr int kAsciiMax = 0x7E;
   static constexpr int kAsciiCount = kAsciiMax - kAsciiMin + 1;
 
   std::vector<Interval> _intervals;
-  std::vector<Glyph> _glyphs;
+  mutable std::vector<Glyph> _glyphs;
   std::vector<uint8_t> _rawBitmap;
   mutable std::vector<uint8_t> _bitmap1b;
   bool _is2Bit = false;
   uint8_t _threshold = 2;
+  bool _streaming = false;
+  std::string _streamPath;
+  uint32_t _streamGlyphsOff = 0;
+  uint32_t _streamGlyphCount = 0;
+  uint32_t _streamBitmapOff = 0;
+  mutable std::vector<StreamEntry> _streamCache;
   int32_t _asciiLut[kAsciiCount] = {};  // glyph index or -1
   int _advanceY = 24;
   int _ascender = 18;
@@ -92,12 +115,16 @@ class EpdFontFamilyBlitter {
   //       * custom stem -> <storyDir>/<stem> -> /fonts/<stem> -> <appDir>/fonts/<stem>
   //   - Fallback (no story font, or `customFonts` is false):
   //       * DefaultFont::Serif  -> serif-small / serif / serif-large per `fontSize`
-  //       * DefaultFont::Reader -> native CrossPoint reader font (returns false)
+  //       * DefaultFont::Reader -> CrossPoint SD .cpfont v4 (from /.crosspoint/settings.json)
+  //                                or native DSN_FONT_READER (returns false if no .cpfont)
   //       * DefaultFont::Sans   -> <appDir>/default.epdfont (medium only, if present) else native
   // Returns true if at least a Regular face was loaded.
   bool loadFamily(const char* storyDir, const char* fontStem,
                   bool customFonts = true, DefaultFont defaultFont = DefaultFont::Reader,
                   FontSize fontSize = FontSize::Medium, uint8_t twoBitThreshold = 2);
+
+  // Load a multi-style CrossPoint .cpfont v4 file directly into _faces[0..3].
+  bool loadCpfont(const char* path, uint8_t twoBitThreshold = 2);
   void unload();
 
   bool isLoaded() const { return _faces[0].isLoaded(); }
@@ -141,6 +168,7 @@ class EpdFontFamilyBlitter {
   };
 
   ResolvedFace resolveStyle(eenk::TextStyle style) const;
+  void finalizeMetrics();
   void blitGlyphToCanvas(const EpdFontFace& face, const EpdFontFace::Glyph& g,
                          int cursorX, int baselineY, bool synthBold, bool synthItalic,
                          int canvasW, int canvasH, int canvasStride);

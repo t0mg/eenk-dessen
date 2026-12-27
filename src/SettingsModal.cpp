@@ -27,7 +27,7 @@ bool runSettingsModal(const dsn_device_info& dev, AppSettings& settings,
                       const std::function<void()>& onApply) {
   const bool hasSerif = AppSettings::hasSerifFont();
   const bool hasSerifLarge = AppSettings::hasSerifLargeFont();
-  const bool hasReader = AppSettings::hostSupportsReaderFont();
+  const bool hasReader = AppSettings::hasReaderFont();
 
   enum class SettingId {
     UseStoryFont,

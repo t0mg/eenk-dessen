@@ -410,4 +410,143 @@ if [[ -f "$STAGING/stories/love/story.bin" ]]; then
 fi
 echo "  PASS"
 
+if [[ -f "$STAGING/stories/love/story.bin" && -f "$PLUGIN_DIR/fonts/serif.epdfont" ]]; then
+  # 13. CrossPoint /.crosspoint/settings.json + .cpfont v4 streaming loader:
+  #     Convert bundled serif{,-bold,-italic}.epdfont into a real multi-style
+  #     2-bit .cpfont v4 (with 12.4 fp4 advanceX + kern/ligature tables to test
+  #     all section offsets), place at /.fonts/Bookerly/Bookerly_12.cpfont, and
+  #     verify auto-detection, Settings ("Reader"), live font switch, non-ASCII
+  #     streaming glyph faults, legacy fontSize migration, and /fonts fallback.
+  echo "[test 13] CrossPoint settings.json + streaming .cpfont v4 blitter..."
+  CP_STG="$STAGING/cpfont_test"
+  rm -rf "$CP_STG"
+  mkdir -p "$CP_STG/stories/love" "$CP_STG/app/fonts" "$CP_STG/.crosspoint" "$CP_STG/.fonts/Bookerly"
+  cp "$STAGING/stories/love"/* "$CP_STG/stories/love/"
+  cp "$PLUGIN_DIR/fonts"/*.epdfont "$CP_STG/app/fonts/"
+
+  python3 - "$PLUGIN_DIR/fonts/serif.epdfont" \
+            "$PLUGIN_DIR/fonts/serif-bold.epdfont" \
+            "$PLUGIN_DIR/fonts/serif-italic.epdfont" \
+            "$CP_STG/.fonts/Bookerly/Bookerly_12.cpfont" <<'PY'
+import struct, sys
+
+def read_epdfont(path):
+    raw = open(path, "rb").read()
+    magic, ver, flags = struct.unpack_from("<IHH", raw, 0)
+    assert magic == 0x46445045 and ver == 1
+    is2bit = (flags & 1) != 0
+    adv_y, _, asc, desc, iv_cnt, gl_cnt, bm_sz = struct.unpack_from("<BBhhIII", raw, 16)
+    off = 34
+    intervals = [struct.unpack_from("<III", raw, off + i * 12) for i in range(iv_cnt)]
+    off += iv_cnt * 12
+    glyphs = [struct.unpack_from("<BBBBhhHI", raw, off + i * 14) for i in range(gl_cnt)]
+    off += gl_cnt * 14
+    bm = raw[off : off + bm_sz]
+    return adv_y, asc, desc, is2bit, intervals, glyphs, bm
+
+def pack_style_as_2bit(path):
+    adv_y, asc, desc, is2bit, intervals, glyphs, bm = read_epdfont(path)
+    iv_data = bytearray()
+    for a, b, o in intervals:
+        iv_data += struct.pack("<III", a, b, o)
+    # Re-encode 1-bit bitmaps into 2-bit (level 3 = black, 0 = white) so we exercise
+    # CrossPoint's real 2-bit .cpfont path + 12.4 fp4 advanceX + kern/ligature offsets.
+    gl_data = bytearray()
+    bm_out = bytearray()
+    for (w, h, adv_x, _pad, left, top, dlen, doff) in glyphs:
+        adv_fp4 = adv_x << 4
+        if w == 0 or h == 0 or dlen == 0:
+            gl_data += struct.pack("<BBHhhH2xI", w, h, adv_fp4, left, top, 0, len(bm_out))
+            continue
+        npix = w * h
+        out_len = (npix + 3) // 4
+        packed = bytearray(out_len)
+        for p in range(npix):
+            if is2bit:
+                lv = (bm[doff + (p >> 2)] >> ((3 - (p & 3)) * 2)) & 3
+            else:
+                bit = (bm[doff + (p >> 3)] >> (7 - (p & 7))) & 1
+                lv = 3 if bit else 0
+            if lv:
+                packed[p >> 2] |= lv << ((3 - (p & 3)) * 2)
+        gl_data += struct.pack("<BBHhhH2xI", w, h, adv_fp4, left, top, out_len, len(bm_out))
+        bm_out += packed
+    # Include non-empty kern & ligature tables to verify exact section-offset skipping.
+    kern_l = struct.pack("<HBHB", ord("A"), 1, ord("V"), 2)
+    kern_r = struct.pack("<HBHB", ord("A"), 1, ord("V"), 2)
+    kern_m = struct.pack("<4b", 0, -4, -4, 0)
+    ligs = struct.pack("<II", (ord("f") << 16) | ord("i"), 0xFB01)
+    sections = iv_data + gl_data + kern_l + kern_r + kern_m + ligs + bm_out
+    return {
+        "iv_cnt": len(intervals), "gl_cnt": len(glyphs),
+        "adv_y": min(255, adv_y), "asc": asc, "desc": desc,
+        "kl": 2, "kr": 2, "klc": 2, "krc": 2, "lig": 1,
+        "sections": sections,
+    }
+
+styles = [
+    (0, pack_style_as_2bit(sys.argv[1])),
+    (1, pack_style_as_2bit(sys.argv[2])),
+    (2, pack_style_as_2bit(sys.argv[3])),
+]
+hdr_sz, toc_sz = 32, 32
+cur = hdr_sz + len(styles) * toc_sz
+header = struct.pack("<8sHHB19s", b"CPFONT\x00\x00", 4, 1, len(styles), bytes(19))
+toc = bytearray()
+body = bytearray()
+for sid, s in styles:
+    toc += struct.pack("<B3xIIBhhHHBBBI4x", sid, s["iv_cnt"], s["gl_cnt"],
+                       s["adv_y"], s["asc"], s["desc"],
+                       s["kl"], s["kr"], s["klc"], s["krc"], s["lig"], cur)
+    cur += len(s["sections"])
+    body += s["sections"]
+with open(sys.argv[4], "wb") as f:
+    f.write(header + toc + body)
+PY
+
+  printf '{"fontFamily":1,"fontSize":12,"sdFontFamilyName":"Bookerly"}\n' > "$CP_STG/.crosspoint/settings.json"
+  # 13a. Library Menu -> Settings shows "Reader" and hides "Font size" while Reader is selected;
+  #      toggling Default font once switches to "Sans" and reveals "Font size".
+  cp_set_out="$(printf "Cncncbb" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
+    DESSEN_FS_ROOT="$CP_STG" "$RUNNER" "$APP")"
+  echo "$cp_set_out" | grep -q "Reader" || { echo "FAIL: Settings did not show Default font = Reader"; exit 1; }
+  echo "$cp_set_out" | grep -q "Font size" || { echo "FAIL: Switching from Reader to Sans did not reveal Font size"; exit 1; }
+
+  # 13b. With custom_fonts=0 & default_font=reader, Love loads Bookerly_12.cpfont
+  #      and renders narrative + non-ASCII punctuation via bitmap blitter.
+  printf "custom_fonts=0\ndefault_font=reader\nfont_size=medium\n" > "$CP_STG/app/settings.ini"
+  rm -f "$CP_STG/app/eenk.log" "$CP_STG/app/active_story"
+  cp_play_out="$(printf "ccc" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
+    DESSEN_TRACE=detail DESSEN_FS_ROOT="$CP_STG" \
+    DESSEN_SNAPSHOT="$ROOT/build/test_cpfont_reader.png" "$RUNNER" "$APP")"
+  grep -q "font=Bookerly_12.cpfont" "$CP_STG/app/eenk.log" || { echo "FAIL: Bookerly_12.cpfont was not loaded"; exit 1; }
+  bm_lines="$(echo "$cp_play_out" | grep -c "bitmap 16," || true)"
+  if [[ "$bm_lines" -lt 8 ]]; then
+    echo "FAIL: expected >= 8 blitted .cpfont text lines, got $bm_lines"
+    exit 1
+  fi
+
+  # 13c. Exercise on-demand non-ASCII streaming glyph fault path (accented Latin-1
+  #      & typographic punctuation in The Intercept) with Bookerly_12.cpfont.
+  if [[ -f "$STAGING/stories/the_intercept/story.bin" ]]; then
+    mkdir -p "$CP_STG/stories/the_intercept"
+    cp "$STAGING/stories/the_intercept/story.bin" "$CP_STG/stories/the_intercept/"
+    rm -f "$CP_STG/app/eenk.log" "$CP_STG/app/active_story"
+    # Library order: 0=Love, 1=The Intercept -> open The Intercept (nc) and advance (cc)
+    printf "ncccb" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
+      DESSEN_FS_ROOT="$CP_STG" "$RUNNER" "$APP" >/dev/null
+    grep -q "font=Bookerly_12.cpfont" "$CP_STG/app/eenk.log" || { echo "FAIL: The Intercept did not load Bookerly_12.cpfont"; exit 1; }
+  fi
+
+  # 13d. Nearest-size + visible /fonts/ root fallback + legacy fontSize slot (2 -> 16pt, snaps to 12pt)
+  mkdir -p "$CP_STG/fonts/Bookerly"
+  mv "$CP_STG/.fonts/Bookerly/Bookerly_12.cpfont" "$CP_STG/fonts/Bookerly/Bookerly-SD_12.cpfont"
+  rm -rf "$CP_STG/.fonts" "$CP_STG/app/eenk.log" "$CP_STG/app/active_story"
+  printf '{"fontFamily":1,"fontSize":2,"sdFontFamilyName":"Bookerly"}\n' > "$CP_STG/.crosspoint/settings.json"
+  printf "cb" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
+    DESSEN_FS_ROOT="$CP_STG" "$RUNNER" "$APP" >/dev/null
+  grep -q "font=Bookerly-SD_12.cpfont" "$CP_STG/app/eenk.log" || { echo "FAIL: /fonts/ non-canonical nearest-size .cpfont fallback failed"; exit 1; }
+  echo "  PASS"
+fi
+
 echo "All eenk-dessen tests passed!"

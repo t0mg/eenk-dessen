@@ -33,12 +33,13 @@ This document covers the architecture, hardware requirements, build system, test
 - Runs [`EenkCore`](https://github.com/t0mg/eenk) and [`inkcpp`](https://github.com/t0mg/inkcpp) (`-DINKCPP_NO_STD -DINKCPP_NO_RTTI -DINKCPP_NO_EXCEPTIONS`) inside the `dessen` RV32IM sandbox using a freestanding C++ runtime (`src/runtime/crt0.S`, `app.ld`, `syscalls.cpp`).
 - Two-step choice reveal ensures long turns always open at line 1 and wait for the reader to page to the end of the narrative before revealing choices.
 
-### Custom `.epdfont` Rich-Text Blitter (`src/EpdFontBlitter.cpp`)
+### Custom `.epdfont` & CrossPoint `.cpfont` Rich-Text Blitter (`src/EpdFontBlitter.cpp`)
 
 - Resolves per-story `.epdfont` families (`regular`, `-bold`, `-italic`, `-bolditalic`) from the story directory, `/fonts/`, or `<appDir>/fonts/`.
-- Ships bundled **Literata** serif families (`serif`, `serif-small` in regular, bold, and italic) alongside CrossPoint's native UI font (`Small` / `Medium` / `Large`) and automatic support for CrossPoint's configured reader font (`DSN_FONT_READER` + `DSN_TEXT_ITALIC`) once supported by the host firmware, with synthetic bold/italic fallbacks.
-- Pre-unpacks 2-bit antialiased glyphs into row-aligned 1-bit bitmaps at load time and composites whole lines into a compact strip buffer blitted via a single `dsn_bitmap()` call per line.
-- Dims previous turns using a 1-bit halftone mask without horizontal separator clutter on custom fonts.
+- Automatically reads CrossPoint's `/.crosspoint/settings.json` (`sdFontFamilyName` + `fontSize`, including legacy migration) and streams the matching multi-style CrossPoint **`.cpfont` v4** file directly from `/.fonts/<family>/` or `/fonts/<family>/` via `dsn_fs_read_at()` (preloading intervals + printable ASCII in batched reads and faulting non-ASCII glyphs on demand so even multi-MB fonts stay under ~50 KB RAM).
+- Ships bundled **Literata** serif families (`serif`, `serif-small` in regular, bold, and italic) alongside CrossPoint's native UI font (`Small` / `Medium` / `Large`) and forward-compatible `DSN_FONT_READER` + `DSN_TEXT_ITALIC` support, with synthetic bold/italic fallbacks.
+- Unpacks 1-bit and 2-bit antialiased glyphs into row-aligned 1-bit bitmaps and composites whole lines into a compact strip buffer blitted via a single `dsn_bitmap()` call per line.
+- Dims previous turns using a 1-bit halftone mask without horizontal separator clutter on `.epdfont` and `.cpfont` fonts.
 
 ### `.media` (ENKM) Strip Renderer (`src/MediaRenderer.cpp`)
 

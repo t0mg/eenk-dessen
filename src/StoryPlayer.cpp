@@ -403,7 +403,7 @@ void StoryPlayer::loadStoryFont() {
     nativeFont = DSN_FONT_SMALL;
   } else if (lowerStem == "sans" || lowerStem == "sans-medium") {
     nativeFont = DSN_FONT_BODY;
-  } else if (effDefault == DefaultFont::Reader) {
+  } else if (effDefault == DefaultFont::Reader && AppSettings::hostSupportsReaderFont()) {
     nativeFont = DSN_FONT_READER;
   } else if (fontSize == FontSize::Small) {
     nativeFont = DSN_FONT_SMALL;
