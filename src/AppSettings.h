@@ -11,7 +11,7 @@ extern "C" {
 // extension. Safe on older hosts: AppSettings::hostSupportsReaderFont() probes
 // runtime support before selecting DSN_FONT_READER or DSN_TEXT_ITALIC.
 #ifndef DSN_FONT_READER
-#define DSN_FONT_READER 8
+#define DSN_FONT_READER 3
 #endif
 #ifndef DSN_TEXT_ITALIC
 #define DSN_TEXT_ITALIC 16
@@ -59,7 +59,7 @@ struct AppSettings {
   // or the host firmware exposes DSN_FONT_READER.
   static bool hasReaderFont();
 
-  // True when the running dessen host binds DSN_FONT_READER (slot 8) distinctly
+  // True when the running dessen host binds DSN_FONT_READER (id 3) distinctly
   // from the DSN_FONT_SMALL fallback used for unknown font IDs on older hosts.
   static bool hostSupportsReaderFont();
 };
