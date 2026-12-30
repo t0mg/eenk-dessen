@@ -36,6 +36,8 @@ class StoryPlayer {
     // Non-owning pointer into _wrappedHistory[pi][li] (deque elements have stable
     // addresses across push_back/pop_front), avoiding ~450 vector/string copies per turn.
     const std::vector<eenk::StyledRun>* runs = nullptr;
+    // Optional linkId -> active choiceIdx table for current-turn paragraphs with <a> links.
+    const std::vector<int16_t>* linkChoices = nullptr;
     std::string imagePath;
     bool isImage = false;
     bool isSeparator = false;
@@ -67,11 +69,15 @@ class StoryPlayer {
   void drawChoicePill(const dsn_device_info& dev, size_t idx, int cy,
                       bool isSelected, bool isPressed);
   void flashChoiceActivation(const dsn_device_info& dev, size_t idx);
+  void flashInlineLinkActivation(const dsn_device_info& dev, size_t idx);
+  int findInlineLinkAt(int tx, int ty) const;
   void updateChoiceHighlight(const dsn_device_info& dev, int oldIdx, int newIdx);
   int measureNativeWord(const std::string& word) const;
   void wrapNativeText(const std::string& text, int maxWidth,
                       std::vector<std::vector<eenk::StyledRun>>& outLines,
                       eenk::TextStyle lineStyle = eenk::TextStyle::Regular) const;
+  void wrapNativeRuns(const std::vector<eenk::StyledRun>& runs, int maxWidth,
+                      std::vector<std::vector<eenk::StyledRun>>& outLines) const;
 
   bool runStoryMenu(const dsn_device_info& dev);
   bool runChapterPicker(const dsn_device_info& dev, neu::ModalBounds& bounds);
@@ -82,7 +88,7 @@ class StoryPlayer {
   void revealChoices(const dsn_device_info& dev);
   void scrollToChoices(const dsn_device_info& dev);
   void scrollToSelectedChoice(const dsn_device_info& dev);
-  void selectChoice(const dsn_device_info& dev, size_t idx);
+  void selectChoice(const dsn_device_info& dev, size_t idx, bool fromInlineLink = false);
 
   int narrativeLineHeight() const;
   int indicatorHeight() const;
@@ -138,6 +144,7 @@ class StoryPlayer {
   std::string _errorMsg;
 
   // Laid-out visual representation for the current screen width
+  std::vector<std::vector<int16_t>> _paraLinkChoices;
   std::vector<VisualLine> _lines;
   std::vector<eenk::LineMetric> _lineMetrics;
   std::vector<int> _lineOffsets;
@@ -154,6 +161,19 @@ class StoryPlayer {
 
   // Hit-testing rects & unclipped Y positions from the last draw()
   struct RectHit { int x, y, w, h; };
+  struct InlineLinkHit {
+    int x = 0;       // padded tap rect
+    int y = 0;
+    int w = 0;
+    int h = 0;
+    int drawX = 0;   // tight visual span rect
+    int drawY = 0;
+    int drawW = 0;
+    int drawH = 0;
+    int choiceIdx = -1;
+    size_t lineIndex = 0;
+  };
+  std::vector<InlineLinkHit> _inlineLinkHits;
   std::vector<RectHit> _choiceHitRects;
   std::vector<int> _choiceDrawY;
   RectHit _menuBtnRect{0, 0, 0, 0};

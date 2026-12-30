@@ -974,10 +974,11 @@ void EpdFontFamilyBlitter::wrapRuns(const std::vector<eenk::StyledRun>& runs, in
   outLines.clear();
   if (!isLoaded() || runs.empty() || maxWidth <= 0) return;
 
-  // Split runs into word and space tokens, preserving styling across word boundaries.
+  // Split runs into word and space tokens, preserving styling and inline linkId across word boundaries.
   struct Token {
     std::string text;
     eenk::TextStyle style;
+    uint16_t linkId = 0;
     int width = 0;
     bool isSpace = false;
     bool isNewline = false;
@@ -989,12 +990,12 @@ void EpdFontFamilyBlitter::wrapRuns(const std::vector<eenk::StyledRun>& runs, in
     size_t i = 0;
     while (i < s.size()) {
       if (s[i] == '\n') {
-        tokens.push_back({"\n", run.style, 0, false, true});
+        tokens.push_back({"\n", run.style, run.linkId, 0, false, true});
         ++i;
       } else if (s[i] == ' ' || s[i] == '\t') {
         size_t j = i;
         while (j < s.size() && (s[j] == ' ' || s[j] == '\t')) ++j;
-        Token t{" ", run.style, measureText(" ", 1, run.style), true, false};
+        Token t{" ", run.style, run.linkId, measureText(" ", 1, run.style), true, false};
         tokens.push_back(std::move(t));
         i = j;
       } else {
@@ -1002,7 +1003,7 @@ void EpdFontFamilyBlitter::wrapRuns(const std::vector<eenk::StyledRun>& runs, in
         while (j < s.size() && s[j] != ' ' && s[j] != '\t' && s[j] != '\n') ++j;
         std::string word = s.substr(i, j - i);
         int w = measureText(word, run.style);
-        tokens.push_back({std::move(word), run.style, w, false, false});
+        tokens.push_back({std::move(word), run.style, run.linkId, w, false, false});
         i = j;
       }
     }
@@ -1012,9 +1013,17 @@ void EpdFontFamilyBlitter::wrapRuns(const std::vector<eenk::StyledRun>& runs, in
   int curW = 0;
 
   auto flushLine = [&]() {
-    // Strip trailing space on line
-    while (!curLine.empty() && curLine.back().text == " ") {
-      curLine.pop_back();
+    // Strip trailing spaces on line (even if merged into the end of a styled/link run).
+    while (!curLine.empty()) {
+      auto& backText = curLine.back().text;
+      while (!backText.empty() && backText.back() == ' ') {
+        backText.pop_back();
+      }
+      if (backText.empty()) {
+        curLine.pop_back();
+      } else {
+        break;
+      }
     }
     if (!curLine.empty()) {
       outLines.push_back(std::move(curLine));
@@ -1023,11 +1032,11 @@ void EpdFontFamilyBlitter::wrapRuns(const std::vector<eenk::StyledRun>& runs, in
     curW = 0;
   };
 
-  auto appendRun = [&](const std::string& text, eenk::TextStyle style) {
-    if (!curLine.empty() && curLine.back().style == style) {
+  auto appendRun = [&](const std::string& text, eenk::TextStyle style, uint16_t linkId) {
+    if (!curLine.empty() && curLine.back().style == style && curLine.back().linkId == linkId) {
       curLine.back().text += text;
     } else {
-      curLine.emplace_back(text, style);
+      curLine.emplace_back(text, style, linkId);
     }
   };
 
@@ -1038,7 +1047,7 @@ void EpdFontFamilyBlitter::wrapRuns(const std::vector<eenk::StyledRun>& runs, in
     }
     if (tok.isSpace) {
       if (!curLine.empty()) {
-        appendRun(tok.text, tok.style);
+        appendRun(tok.text, tok.style, tok.linkId);
         curW += tok.width;
       }
       continue;
@@ -1046,7 +1055,7 @@ void EpdFontFamilyBlitter::wrapRuns(const std::vector<eenk::StyledRun>& runs, in
     if (curW > 0 && curW + tok.width > maxWidth) {
       flushLine();
     }
-    appendRun(tok.text, tok.style);
+    appendRun(tok.text, tok.style, tok.linkId);
     curW += tok.width;
   }
   flushLine();

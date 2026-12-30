@@ -648,4 +648,59 @@ JSON
   echo "  PASS"
 fi
 
+# 17. Inline <a>...</a> choice links (underlines + 1-tap activation before reveal, both .epdfont and native font)
+if [[ -f "$ROOT/test/fixtures/inline_links_demo/story.bin" ]]; then
+  echo "[test 17] Inline choice links (<a>...</a> underline + 1-tap before reveal, serif & native)..."
+  IL_STG="$STAGING/inline_links"
+  rm -rf "$IL_STG" && mkdir -p "$IL_STG/stories/inline_links_demo" "$IL_STG/app/fonts"
+  cp "$ROOT/test/fixtures/inline_links_demo/story.bin" "$IL_STG/stories/inline_links_demo/"
+  cp "$PLUGIN_DIR/fonts"/*.epdfont "$IL_STG/app/fonts/" 2>/dev/null || true
+
+  # 17a. Serif (.epdfont) mode: open story (c), find the 2px solid underline for "north" (first link),
+  # verify 3+ underlines drawn (north + wrapped cloak link + bold examine link; NOT inactive "locked cellar"),
+  # then tap directly on "north" WITHOUT revealing choices and verify we jumped straight to "The bar is pitch dark."
+  il_serif_out="$(printf "c\n" | DESSEN_LOCALE=en DESSEN_PSRAM=1 DESSEN_BOARD=both \
+    DESSEN_SCREEN=480x800 DESSEN_FS_ROOT="$IL_STG" "$RUNNER" "$APP")"
+  # Extract first underline fill (width < 400 to exclude full-width 448px choice separator rule)
+  north_tap="$(python3 - "$il_serif_out" <<'PY'
+import re, sys
+fills = re.findall(r'fill (\d+),(\d+) (\d+)x2 c4', sys.argv[1])
+links = [(int(x), int(y), int(w)) for x, y, w in fills if int(w) < 400]
+assert len(links) >= 4, f"Expected >=4 active underline spans (north + wrapped cloak + examine), got {links}"
+x, y, w = links[0]
+print(f"{x + w // 2},{y - 10}")
+PY
+)"
+  rm -rf "$IL_STG/app/save-"* "$IL_STG/app/active_story"
+  il_tap_out="$(printf "c\nt%s\nb\n" "$north_tap" | DESSEN_LOCALE=en DESSEN_PSRAM=1 DESSEN_BOARD=both \
+    DESSEN_SCREEN=480x800 DESSEN_FS_ROOT="$IL_STG" "$RUNNER" "$APP")"
+  # After tapping "north", we are in the bar (only 1 active underline: "return to foyer"; old foyer links suppressed)
+  python3 - "$il_tap_out" <<'PY'
+import re, sys
+frames = sys.argv[1].split("\nrefresh\n")
+bar_frames = [f for f in frames if "Inline Links Demo" in f and len([1 for _,_,w in re.findall(r'fill (\d+),(\d+) (\d+)x2 c4', f) if int(w) < 400]) == 1]
+assert bar_frames, "Expected post-tap Bar frame with exactly 1 active inline link (old-turn links suppressed)"
+PY
+
+  # 17b. Native CrossPoint font mode (custom_fonts=0): verify inline link underlines & 1-tap activation work too.
+  rm -rf "$IL_STG/app/save-"* "$IL_STG/app/active_story"
+  printf "custom_fonts=0\ndefault_font=sans\n" > "$IL_STG/app/settings.ini"
+  il_nat_out="$(printf "c\n" | DESSEN_LOCALE=en DESSEN_PSRAM=1 DESSEN_BOARD=both \
+    DESSEN_SCREEN=480x800 DESSEN_FS_ROOT="$IL_STG" "$RUNNER" "$APP")"
+  nat_tap="$(python3 - "$il_nat_out" <<'PY'
+import re, sys
+fills = re.findall(r'fill (\d+),(\d+) (\d+)x2 c4', sys.argv[1])
+links = [(int(x), int(y), int(w)) for x, y, w in fills if int(w) < 400]
+assert len(links) >= 4, f"Expected >=4 native active underline spans, got {links}"
+x, y, w = links[0]
+print(f"{x + w // 2},{y - 8}")
+PY
+)"
+  rm -rf "$IL_STG/app/save-"* "$IL_STG/app/active_story"
+  il_nat_tap="$(printf "c\nt%s\nb\n" "$nat_tap" | DESSEN_LOCALE=en DESSEN_PSRAM=1 DESSEN_BOARD=both \
+    DESSEN_SCREEN=480x800 DESSEN_FS_ROOT="$IL_STG" "$RUNNER" "$APP")"
+  grep -q "The bar is pitch dark" <<< "$il_nat_tap" || { echo "FAIL: native 1-tap on inline link 'north' did not advance to bar"; exit 1; }
+  echo "  PASS (serif + native underlines, 1-tap before reveal, old-turn suppression)"
+fi
+
 echo "All eenk-dessen tests passed!"

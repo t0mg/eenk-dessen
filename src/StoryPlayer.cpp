@@ -795,6 +795,193 @@ void StoryPlayer::wrapNativeText(const std::string& text, int maxWidth,
   }
 }
 
+void StoryPlayer::wrapNativeRuns(const std::vector<eenk::StyledRun>& runs, int maxWidth,
+                                 std::vector<std::vector<eenk::StyledRun>>& outLines) const {
+  outLines.clear();
+  if (runs.empty() || maxWidth <= 0) return;
+
+  // Determine uniform line style matching formatRunsForNative().
+  bool anyNonWs = false;
+  bool allBold = true;
+  bool allItalic = true;
+  for (const auto& r : runs) {
+    bool hasNonWs = false;
+    for (char c : r.text) {
+      if (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
+        hasNonWs = true;
+        break;
+      }
+    }
+    if (!hasNonWs) continue;
+    anyNonWs = true;
+    if (r.style != eenk::TextStyle::Bold && r.style != eenk::TextStyle::BoldItalic) {
+      allBold = false;
+    }
+    if (r.style != eenk::TextStyle::Italic && r.style != eenk::TextStyle::BoldItalic) {
+      allItalic = false;
+    }
+  }
+  eenk::TextStyle lineStyle = eenk::TextStyle::Regular;
+  if (anyNonWs && allBold) {
+    lineStyle = (allItalic && _nativeStoryItalic) ? eenk::TextStyle::BoldItalic : eenk::TextStyle::Bold;
+  } else if (anyNonWs && allItalic && _nativeStoryItalic) {
+    lineStyle = eenk::TextStyle::Italic;
+  }
+
+  // Group runs into whitespace-separated visual clusters so punctuation like "<a>north</a>,"
+  // stays attached to its word while keeping distinct linkIds per segment.
+  struct Seg {
+    std::string text;
+    uint16_t linkId = 0;
+  };
+  struct Cluster {
+    std::vector<Seg> segs;
+    std::string plain;
+    bool isNewline = false;
+  };
+
+  std::vector<Cluster> clusters;
+  Cluster cur;
+  auto finishCluster = [&]() {
+    if (!cur.segs.empty()) {
+      clusters.push_back(std::move(cur));
+      cur = Cluster{};
+    }
+  };
+
+  for (const auto& r : runs) {
+    const std::string& s = r.text;
+    size_t i = 0;
+    while (i < s.size()) {
+      if (s[i] == '\n') {
+        finishCluster();
+        Cluster nl;
+        nl.isNewline = true;
+        clusters.push_back(std::move(nl));
+        ++i;
+      } else if (s[i] == ' ' || s[i] == '\t' || s[i] == '\r') {
+        finishCluster();
+        while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r')) ++i;
+      } else {
+        size_t j = i;
+        while (j < s.size() && s[j] != ' ' && s[j] != '\t' && s[j] != '\n' && s[j] != '\r') ++j;
+        std::string part = s.substr(i, j - i);
+        cur.plain += part;
+        if (!cur.segs.empty() && cur.segs.back().linkId == r.linkId) {
+          cur.segs.back().text += part;
+        } else {
+          cur.segs.push_back(Seg{std::move(part), r.linkId});
+        }
+        i = j;
+      }
+    }
+  }
+  finishCluster();
+
+  const int measureFlags = nativeStyleFlags(lineStyle, _nativeStoryItalic);
+  const int spaceW = measureNativeWord(" ");
+  std::vector<Cluster> lineClusters;
+  int curW = 0;
+
+  auto joinPlain = [](const std::vector<Cluster>& cs) -> std::string {
+    std::string s;
+    for (size_t k = 0; k < cs.size(); ++k) {
+      if (k > 0) s.push_back(' ');
+      s += cs[k].plain;
+    }
+    return s;
+  };
+
+  auto emitLineRuns = [&](const std::vector<Cluster>& cs) {
+    std::vector<eenk::StyledRun> lineRuns;
+    auto pushSeg = [&](const std::string& txt, uint16_t lid) {
+      if (txt.empty()) return;
+      if (!lineRuns.empty() && lineRuns.back().linkId == lid) {
+        lineRuns.back().text += txt;
+      } else {
+        lineRuns.emplace_back(txt, lineStyle, lid);
+      }
+    };
+    for (size_t k = 0; k < cs.size(); ++k) {
+      if (k > 0) {
+        // Space stays inside linkId only if both adjacent segments belong to the same link.
+        uint16_t prevLid = cs[k - 1].segs.empty() ? 0 : cs[k - 1].segs.back().linkId;
+        uint16_t nextLid = cs[k].segs.empty() ? 0 : cs[k].segs.front().linkId;
+        uint16_t spLid = (prevLid != 0 && prevLid == nextLid) ? prevLid : 0;
+        pushSeg(" ", spLid);
+      }
+      for (const auto& seg : cs[k].segs) {
+        pushSeg(seg.text, seg.linkId);
+      }
+    }
+    if (!lineRuns.empty()) {
+      outLines.push_back(std::move(lineRuns));
+    }
+  };
+
+  auto flushLine = [&](std::vector<Cluster>& carry) {
+    while (!lineClusters.empty()) {
+      std::string joined = joinPlain(lineClusters);
+      if (lineClusters.size() == 1 ||
+          measureNativeWidth(joined, _nativeStoryFont, measureFlags) <= maxWidth) {
+        emitLineRuns(lineClusters);
+        lineClusters.clear();
+        curW = 0;
+        return;
+      }
+      carry.push_back(std::move(lineClusters.back()));
+      lineClusters.pop_back();
+    }
+    curW = 0;
+  };
+
+  for (auto& cl : clusters) {
+    if (cl.isNewline) {
+      std::vector<Cluster> carry;
+      flushLine(carry);
+      while (!carry.empty()) {
+        for (auto it = carry.rbegin(); it != carry.rend(); ++it) {
+          lineClusters.push_back(std::move(*it));
+        }
+        carry.clear();
+        flushLine(carry);
+      }
+      continue;
+    }
+    int cw = measureNativeWord(cl.plain);
+    if (!lineClusters.empty() && curW + spaceW + cw > maxWidth) {
+      std::vector<Cluster> carry;
+      flushLine(carry);
+      for (auto it = carry.rbegin(); it != carry.rend(); ++it) {
+        int w2 = measureNativeWord(it->plain);
+        curW = lineClusters.empty() ? w2 : (curW + spaceW + w2);
+        lineClusters.push_back(std::move(*it));
+      }
+      if (!lineClusters.empty() && curW + spaceW + cw > maxWidth) {
+        std::vector<Cluster> carry2;
+        flushLine(carry2);
+        for (auto it = carry2.rbegin(); it != carry2.rend(); ++it) {
+          int w2 = measureNativeWord(it->plain);
+          curW = lineClusters.empty() ? w2 : (curW + spaceW + w2);
+          lineClusters.push_back(std::move(*it));
+        }
+      }
+    }
+    curW = lineClusters.empty() ? cw : (curW + spaceW + cw);
+    lineClusters.push_back(std::move(cl));
+  }
+
+  std::vector<Cluster> carry;
+  flushLine(carry);
+  while (!carry.empty()) {
+    for (auto it = carry.rbegin(); it != carry.rend(); ++it) {
+      lineClusters.push_back(std::move(*it));
+    }
+    carry.clear();
+    flushLine(carry);
+  }
+}
+
 void StoryPlayer::rebuildLayout(const dsn_device_info& dev) {
   const uint32_t t0 = PerfLog::nowSec();
   const PerfCounters c0 = PerfLog::snapshot();
@@ -827,9 +1014,20 @@ void StoryPlayer::rebuildLayout(const dsn_device_info& dev) {
       if (_font.isLoaded()) {
         _font.wrapRuns(para.runs, contentW, cachedLines);
       } else {
-        eenk::TextStyle lineStyle = eenk::TextStyle::Regular;
-        const std::string formatted = formatRunsForNative(para.runs, _nativeStoryItalic, lineStyle);
-        wrapNativeText(formatted, contentW, cachedLines, lineStyle);
+        bool hasLinks = false;
+        for (const auto& r : para.runs) {
+          if (r.linkId != 0) {
+            hasLinks = true;
+            break;
+          }
+        }
+        if (hasLinks) {
+          wrapNativeRuns(para.runs, contentW, cachedLines);
+        } else {
+          eenk::TextStyle lineStyle = eenk::TextStyle::Regular;
+          const std::string formatted = formatRunsForNative(para.runs, _nativeStoryItalic, lineStyle);
+          wrapNativeText(formatted, contentW, cachedLines, lineStyle);
+        }
       }
       ++newlyWrapped;
     }
@@ -846,6 +1044,31 @@ void StoryPlayer::rebuildLayout(const dsn_device_info& dev) {
     totalWrappedLines = (totalWrappedLines > cost) ? (totalWrappedLines - cost) : 0;
     _history.pop_front();
     _wrappedHistory.pop_front();
+  }
+
+  // Pass 2.5: resolve active inline <a>...</a> links for current-turn paragraphs.
+  _paraLinkChoices.assign(_history.size(), {});
+  if (!_choices.empty() && !_storyEnded) {
+    std::vector<std::string> normChoices;
+    for (size_t pi = 0; pi < _history.size(); ++pi) {
+      const auto& para = _history[pi];
+      if (para.isOld || para.isImage) continue;
+      bool hasLinks = false;
+      for (const auto& r : para.runs) {
+        if (r.linkId != 0) {
+          hasLinks = true;
+          break;
+        }
+      }
+      if (!hasLinks) continue;
+      if (normChoices.empty()) {
+        normChoices.reserve(_choices.size());
+        for (const auto& ch : _choices) {
+          normChoices.push_back(eenk::normalizeMarkupForLinkMatch(ch.rawText.c_str()));
+        }
+      }
+      eenk::resolveLinksForRuns(para.runs, normChoices, _paraLinkChoices[pi]);
+    }
   }
 
   // Pass 3: build flat visual line list using non-owning pointers into `_wrappedHistory`.
@@ -884,9 +1107,14 @@ void StoryPlayer::rebuildLayout(const dsn_device_info& dev) {
     }
 
     auto& cachedLines = _wrappedHistory[pi];
+    const std::vector<int16_t>* linkChoicesPtr =
+        (!para.isOld && pi < _paraLinkChoices.size() && !_paraLinkChoices[pi].empty())
+            ? &_paraLinkChoices[pi]
+            : nullptr;
     for (size_t li = 0; li < cachedLines.size(); ++li) {
       VisualLine vl;
       vl.runs = &cachedLines[li];
+      vl.linkChoices = linkChoicesPtr;
       vl.isOld = para.isOld;
       vl.drawHeight = lh;
       vl.totalHeight = lh + (li + 1 == cachedLines.size() ? paraGap : 0);
@@ -1061,6 +1289,77 @@ void StoryPlayer::flashChoiceActivation(const dsn_device_info& dev, size_t idx) 
   dsn_refresh();
 }
 
+void StoryPlayer::flashInlineLinkActivation(const dsn_device_info& dev, size_t idx) {
+  const int vpTop = viewportTop();
+  const int vpBot = viewportBottom(dev);
+  const int contentW = static_cast<int>(dev.width) - kMarginX * 2;
+  const int lh = narrativeLineHeight();
+
+  bool drewAny = false;
+  for (const auto& hit : _inlineLinkHits) {
+    if (hit.choiceIdx != static_cast<int>(idx) || hit.drawW <= 0) continue;
+    const int bgX = std::max(0, hit.drawX - 2);
+    const int bgW = std::min(static_cast<int>(dev.width) - bgX, hit.drawW + 4);
+    const int clipY = std::max(vpTop, hit.drawY);
+    const int clipH = std::min(vpBot, hit.drawY + hit.drawH) - clipY;
+    if (bgW <= 0 || clipH <= 0) continue;
+
+    dsn_set_clip(bgX, clipY, bgW, clipH);
+    dsn_fill(bgX, hit.drawY, bgW, hit.drawH, DSN_BLACK);
+    if (hit.lineIndex < _lines.size() && _lines[hit.lineIndex].runs) {
+      if (_font.isLoaded()) {
+        _font.drawRuns(kMarginX, hit.drawY, contentW, *_lines[hit.lineIndex].runs, DSN_WHITE, false);
+      } else {
+        std::string plain;
+        int styleFlags = 0;
+        for (const auto& r : *_lines[hit.lineIndex].runs) {
+          plain += r.text;
+          styleFlags |= nativeStyleFlags(r.style, _nativeStoryItalic);
+        }
+        drawTextClamped(kMarginX, hit.drawY, contentW, lh, plain, _nativeStoryFont,
+                        DSN_ALIGN_LEFT, DSN_TEXT_INVERTED | styleFlags);
+      }
+    }
+    drewAny = true;
+  }
+  dsn_set_clip(0, 0, -1, -1);
+  if (drewAny) {
+    dsn_refresh();
+  }
+}
+
+int StoryPlayer::findInlineLinkAt(int tx, int ty) const {
+  if (_choices.empty() || _storyEnded || _inlineLinkHits.empty()) return -1;
+
+  // Pass 1: exact visual bounds (±2px horizontal tolerance).
+  for (const auto& hit : _inlineLinkHits) {
+    if (hit.choiceIdx >= 0 && static_cast<size_t>(hit.choiceIdx) < _choices.size() &&
+        tx >= hit.drawX - 2 && tx < hit.drawX + hit.drawW + 2 &&
+        ty >= hit.drawY && ty < hit.drawY + hit.drawH) {
+      return hit.choiceIdx;
+    }
+  }
+
+  // Pass 2: padded tap rects, choosing closest link center on adjacent-line overlap.
+  int bestChoice = -1;
+  int bestDistSq = 0;
+  for (const auto& hit : _inlineLinkHits) {
+    if (hit.choiceIdx < 0 || static_cast<size_t>(hit.choiceIdx) >= _choices.size()) continue;
+    if (hitContains(tx, ty, hit.x, hit.y, hit.w, hit.h)) {
+      const int cx = std::max(hit.drawX, std::min(tx, hit.drawX + hit.drawW));
+      const int cy = hit.drawY + hit.drawH / 2;
+      const int dx = tx - cx;
+      const int dy = ty - cy;
+      const int distSq = dx * dx + dy * dy;
+      if (bestChoice < 0 || distSq < bestDistSq) {
+        bestChoice = hit.choiceIdx;
+        bestDistSq = distSq;
+      }
+    }
+  }
+  return bestChoice;
+}
+
 void StoryPlayer::updateChoiceHighlight(const dsn_device_info& dev, int oldIdx, int newIdx) {
   if (oldIdx == newIdx) return;
   const int vpTop = viewportTop();
@@ -1102,6 +1401,7 @@ void StoryPlayer::draw(const dsn_device_info& dev) {
   _menuBtnRect = {w - kMarginX - 52, 0, 52 + kMarginX, 8 + barH};
   _endMenuBtnRect = {0, 0, 0, 0};
   _inlineIndicatorRect = {0, 0, 0, 0};
+  _inlineLinkHits.clear();
   _choiceHitRects.assign(_choiceLayouts.size(), {0, 0, 0, 0});
   _choiceDrawY.assign(_choiceLayouts.size(), 0);
 
@@ -1129,8 +1429,84 @@ void StoryPlayer::draw(const dsn_device_info& dev) {
     } else {
       // Never slice text lines horizontally across viewport edges.
       if (lineY < vpTop || lineY + vl.drawHeight > vpBot || !vl.runs) continue;
+      auto recordInlineSpan = [&](int drawX, int drawW, int choiceIdx, int underlineY,
+                                  const std::string& label) {
+        if (drawW <= 2) return;
+        const int clampedW = std::min(kMarginX + contentW - drawX, drawW);
+        if (clampedW <= 2) return;
+        dsn_fill(drawX, underlineY, clampedW, 2, DSN_BLACK);
+
+        constexpr int kPadX = 4;
+        constexpr int kPadY = 6;
+        InlineLinkHit hit;
+        hit.drawX = drawX;
+        hit.drawY = lineY;
+        hit.drawW = clampedW;
+        hit.drawH = lh;
+        hit.x = std::max(0, drawX - kPadX);
+        hit.y = std::max(vpTop, lineY - kPadY);
+        hit.w = std::min(w, drawX + clampedW + kPadX) - hit.x;
+        hit.h = std::min(vpBot, lineY + lh + kPadY) - hit.y;
+        hit.choiceIdx = choiceIdx;
+        hit.lineIndex = i;
+        _inlineLinkHits.push_back(hit);
+
+        char descBuf[96];
+        int dn = std::snprintf(descBuf, sizeof(descBuf), "inline_link\n%d\n%.48s",
+                               choiceIdx, label.c_str());
+        if (dn > 0) {
+          dsn_describe(drawX, lineY, clampedW, lh, descBuf,
+                       std::min(dn, static_cast<int>(sizeof(descBuf) - 1)));
+        }
+      };
+
       if (_font.isLoaded()) {
         _font.drawRuns(kMarginX, lineY, contentW, *vl.runs, DSN_BLACK, /*halftone=*/vl.isOld);
+        if (!vl.isOld && vl.linkChoices) {
+          const int underlineY = std::min(lineY + lh - 2, lineY + _font.baselineOffset() + 3);
+          const auto& runs = *vl.runs;
+          const auto& lc = *vl.linkChoices;
+          int curX = kMarginX;
+          size_t ri = 0;
+          while (ri < runs.size()) {
+            const uint16_t lid = runs[ri].linkId;
+            const int16_t choiceIdx =
+                (lid > 0 && lid < lc.size()) ? lc[lid] : static_cast<int16_t>(-1);
+            if (choiceIdx < 0) {
+              curX += _font.measureText(runs[ri].text, runs[ri].style);
+              ++ri;
+              continue;
+            }
+            size_t spanEnd = ri + 1;
+            while (spanEnd < runs.size() && runs[spanEnd].linkId == lid) {
+              ++spanEnd;
+            }
+            std::string spanLabel;
+            int spanStartX = curX;
+            int drawX = -1;
+            int drawEndX = curX;
+            for (size_t k = ri; k < spanEnd; ++k) {
+              const std::string& rt = runs[k].text;
+              size_t lead = 0;
+              while (lead < rt.size() && (rt[lead] == ' ' || rt[lead] == '\t')) ++lead;
+              size_t trail = rt.size();
+              while (trail > lead && (rt[trail - 1] == ' ' || rt[trail - 1] == '\t')) --trail;
+              const int fullW = _font.measureText(rt, runs[k].style);
+              if (lead < trail) {
+                if (drawX < 0) {
+                  drawX = curX + (lead > 0 ? _font.measureText(rt.c_str(), lead, runs[k].style) : 0);
+                }
+                drawEndX = curX + _font.measureText(rt.c_str(), trail, runs[k].style);
+                spanLabel.append(rt, lead, trail - lead);
+              }
+              curX += fullW;
+            }
+            if (drawX >= spanStartX && drawEndX > drawX) {
+              recordInlineSpan(drawX, drawEndX - drawX, choiceIdx, underlineY, spanLabel);
+            }
+            ri = spanEnd;
+          }
+        }
       } else {
         std::string plain;
         int styleFlags = 0;
@@ -1140,6 +1516,47 @@ void StoryPlayer::draw(const dsn_device_info& dev) {
         }
         drawTextClamped(kMarginX, lineY, contentW, lh, plain, _nativeStoryFont, DSN_ALIGN_LEFT,
                         styleFlags);
+        if (!vl.isOld && vl.linkChoices) {
+          const int underlineY = lineY + lh - 3;
+          const int pipeW = measureNativeWidth("|", 1, _nativeStoryFont, styleFlags);
+          const auto& runs = *vl.runs;
+          const auto& lc = *vl.linkChoices;
+          std::string prefix;
+          size_t ri = 0;
+          while (ri < runs.size()) {
+            const uint16_t lid = runs[ri].linkId;
+            const int16_t choiceIdx =
+                (lid > 0 && lid < lc.size()) ? lc[lid] : static_cast<int16_t>(-1);
+            if (choiceIdx < 0) {
+              prefix += runs[ri].text;
+              ++ri;
+              continue;
+            }
+            size_t spanEnd = ri + 1;
+            std::string spanText;
+            while (spanEnd < runs.size() && runs[spanEnd].linkId == lid) {
+              ++spanEnd;
+            }
+            for (size_t k = ri; k < spanEnd; ++k) spanText += runs[k].text;
+
+            size_t lead = 0;
+            while (lead < spanText.size() && (spanText[lead] == ' ' || spanText[lead] == '\t')) ++lead;
+            size_t trail = spanText.size();
+            while (trail > lead && (spanText[trail - 1] == ' ' || spanText[trail - 1] == '\t')) --trail;
+            prefix.append(spanText, 0, lead);
+            if (lead < trail) {
+              const std::string core = spanText.substr(lead, trail - lead);
+              const int startX = prefix.empty()
+                                     ? 0
+                                     : std::max(0, measureNativeWidth(prefix + "|", _nativeStoryFont, styleFlags) - pipeW);
+              prefix += core;
+              const int endX = std::max(startX + 4, measureNativeWidth(prefix + "|", _nativeStoryFont, styleFlags) - pipeW);
+              recordInlineSpan(kMarginX + startX, endX - startX, choiceIdx, underlineY, core);
+            }
+            prefix.append(spanText, trail, spanText.size() - trail);
+            ri = spanEnd;
+          }
+        }
       }
     }
   }
@@ -1400,15 +1817,19 @@ void StoryPlayer::scrollToLatestTurn(const dsn_device_info& dev, bool showChoice
   }
 }
 
-void StoryPlayer::selectChoice(const dsn_device_info& dev, size_t idx) {
+void StoryPlayer::selectChoice(const dsn_device_info& dev, size_t idx, bool fromInlineLink) {
   if (idx >= _choices.size()) return;
 
   const uint32_t t0 = PerfLog::nowSec();
-  PerfLog::logf("CHOOSE idx=%u text='%.40s'", static_cast<unsigned>(idx),
-                _choices[idx].rawText.c_str());
+  PerfLog::logf("CHOOSE idx=%u inline=%d text='%.40s'", static_cast<unsigned>(idx),
+                fromInlineLink ? 1 : 0, _choices[idx].rawText.c_str());
 
   // 1. Immediate visual acknowledgment before stepping Ink / laying out.
-  flashChoiceActivation(dev, idx);
+  if (fromInlineLink) {
+    flashInlineLinkActivation(dev, idx);
+  } else {
+    flashChoiceActivation(dev, idx);
+  }
 
   // 2. Auto-checkpoint (opt-in via @autocheckpoint / FLAG_AUTO_CHECKPOINT):
   //    snapshot BEFORE marking history old and BEFORE runner.choose() so
@@ -1938,6 +2359,16 @@ bool StoryPlayer::run(const dsn_device_info& dev, const std::string& storyBinPat
             _needsSave = false;
           }
           break;
+        }
+
+        // Active underlined inline links in current-turn prose activate immediately on 1 tap,
+        // even before the bottom choice list is revealed.
+        if (!_choices.empty() && !_storyEnded) {
+          const int inlineIdx = findInlineLinkAt(tx, ty);
+          if (inlineIdx >= 0 && static_cast<size_t>(inlineIdx) < _choices.size()) {
+            selectChoice(dev, static_cast<size_t>(inlineIdx), /*fromInlineLink=*/true);
+            break;
+          }
         }
 
         // Revealed choices take priority on tap.
