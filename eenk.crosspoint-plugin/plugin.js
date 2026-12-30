@@ -1664,18 +1664,52 @@
 
   /* ── Browser UI (CrossPoint dark & light theme native) ──────────────── */
 
+  function isCaptivePortalBrowser(userAgent) {
+    const ua =
+      typeof userAgent === 'string'
+        ? userAgent
+        : typeof navigator !== 'undefined' && navigator && navigator.userAgent
+        ? String(navigator.userAgent)
+        : '';
+    if (!ua) return false;
+    // Android CaptivePortalLogin WebView blocks <input type="file"> (omits onShowFileChooser).
+    if (/\bAndroid\b/i.test(ua) && /(;\s*wv\)|Version\/[\d.]+\s+Chrome\/)/i.test(ua)) {
+      return true;
+    }
+    // iOS / iPadOS Captive Network Assistant (WebKit without Safari/ or third-party browser token).
+    if (
+      /(iPhone|iPad|iPod)/i.test(ua) &&
+      /AppleWebKit/i.test(ua) &&
+      !/Safari\//i.test(ua) &&
+      !/CriOS|FxiOS|EdgiOS|OPiOS/i.test(ua)
+    ) {
+      return true;
+    }
+    // macOS Captive Network Assistant.
+    if (/CaptiveNetworkSupport/i.test(ua)) {
+      return true;
+    }
+    return false;
+  }
+
   function injectStyles() {
     if (typeof document === 'undefined') return;
     if (document.getElementById('eenk-plugin-styles')) return;
     const style = document.createElement('style');
     style.id = 'eenk-plugin-styles';
     style.textContent = [
-      '.eenk-head { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; }',
+      /* Prevent CSS Grid auto-track blowout on mobile viewports when long story titles load */
+      '#plugin-container { grid-template-columns:minmax(0, 1fr); }',
+      '.eenk-card { min-width:0; width:100%; max-width:100%; box-sizing:border-box; overflow-x:hidden; }',
+      '.eenk-card *, .eenk-card *::before, .eenk-card *::after { box-sizing:border-box; }',
+      '@media (max-width: 640px) { .eenk-card { padding:20px 16px; } }',
+
+      '.eenk-head { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; min-width:0; }',
       '.eenk-head-left { min-width:0; flex:1 1 auto; }',
-      '.eenk-head-left h2 { margin:0; font-size:1.15em; }',
+      '.eenk-head-left h2 { margin:0; font-size:1.15em; overflow-wrap:break-word; }',
       '.eenk-sub { margin:2px 0 0 0; font-size:0.82em; color:var(--muted-color, var(--label-color, #666)); }',
       '.eenk-head-actions { display:flex; align-items:center; gap:6px; flex-shrink:0; }',
-      '.eenk-body { margin-top:12px; }',
+      '.eenk-body { margin-top:12px; min-width:0; max-width:100%; }',
       '.eenk-body.collapsed { display:none; }',
 
       /* Buttons matching CrossPoint web.css light & dark tokens */
@@ -1689,13 +1723,21 @@
       '.eenk-btn-danger { background:var(--danger-bg, rgba(180,35,24,0.1)); border-color:var(--danger-border, #b42318); color:var(--danger-color, #b42318); }',
       '.eenk-btn-danger:hover:not(:disabled) { filter:brightness(1.1); }',
 
-      /* Compact single-line upload drop bar */
-      '.eenk-drop { display:flex; align-items:center; justify-content:center; gap:8px; border:1.5px dashed var(--control-border, var(--border-color, #bbb)); border-radius:8px; padding:10px 12px; text-align:center; cursor:pointer; transition:border-color .15s, background-color .15s; margin-bottom:10px; font-size:0.86em; color:var(--label-color, inherit); }',
-      '.eenk-drop:hover, .eenk-drop.dragover { border-color:var(--accent-color, #3d6652); background:var(--accent-color-10, rgba(61,102,82,0.1)); color:var(--title-color, inherit); }',
+      /* Compact upload drop bar (native <label> around visually-hidden <input type="file">) */
+      '.eenk-drop { position:relative; display:flex; align-items:center; justify-content:center; gap:8px; max-width:100%; border:1.5px dashed var(--control-border, var(--border-color, #bbb)); border-radius:8px; padding:10px 12px; text-align:center; cursor:pointer; transition:border-color .15s, background-color .15s; margin-bottom:10px; font-size:0.86em; color:var(--label-color, inherit); }',
+      '.eenk-drop:hover:not(.disabled), .eenk-drop.dragover { border-color:var(--accent-color, #3d6652); background:var(--accent-color-10, rgba(61,102,82,0.1)); color:var(--title-color, inherit); }',
+      '.eenk-drop.disabled { opacity:0.55; cursor:not-allowed; }',
+      '.eenk-drop-text { min-width:0; overflow-wrap:break-word; }',
       '.eenk-drop strong { color:var(--title-color, inherit); }',
+      '.eenk-file-input { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0, 0, 0, 0); clip-path:inset(50%); white-space:nowrap; border:0; opacity:0; pointer-events:none; }',
+
+      /* Captive portal upload notice */
+      '.eenk-notice { border:1px solid var(--warning-border, #e7d4a8); background:var(--warning-bg, rgba(181,142,62,0.1)); color:var(--warning-text, var(--font-color, inherit)); border-radius:8px; padding:10px 12px; margin-bottom:10px; font-size:0.84em; line-height:1.45; overflow-wrap:break-word; }',
+      '.eenk-notice strong { display:block; margin-bottom:2px; }',
+      '.eenk-notice code { font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:0.95em; overflow-wrap:anywhere; }',
 
       /* Status banner */
-      '.eenk-banner { border-radius:6px; padding:8px 10px; margin-bottom:10px; font-size:0.84em; display:none; }',
+      '.eenk-banner { border-radius:6px; padding:8px 10px; margin-bottom:10px; font-size:0.84em; display:none; max-width:100%; overflow-wrap:break-word; }',
       '.eenk-banner.show { display:block; }',
       '.eenk-banner-top { display:flex; justify-content:space-between; align-items:flex-start; gap:8px; }',
       '.eenk-banner-close { background:none; border:none; color:inherit; opacity:0.7; cursor:pointer; padding:0 4px; font-size:1.1em; line-height:1; }',
@@ -1707,26 +1749,26 @@
       '.eenk-bar-fill { height:100%; width:0%; background:var(--accent-color, #3d6652); transition:width .15s ease; }',
 
       /* Filter tabs toolbar */
-      '.eenk-toolbar { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:10px; }',
-      '.eenk-tabs { display:inline-flex; background:var(--bg, rgba(0,0,0,0.06)); border:1px solid var(--border-color, #504b45); border-radius:7px; padding:2px; gap:2px; }',
+      '.eenk-toolbar { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:10px; min-width:0; max-width:100%; }',
+      '.eenk-tabs { display:inline-flex; flex-wrap:wrap; max-width:100%; background:var(--bg, rgba(0,0,0,0.06)); border:1px solid var(--border-color, #504b45); border-radius:7px; padding:2px; gap:2px; }',
       '.eenk-tab { border:none; background:transparent; color:var(--muted-color, var(--label-color, #777)); padding:4px 10px; border-radius:5px; font-size:0.8em; font-weight:500; cursor:pointer; }',
       '.eenk-tab:hover { color:var(--title-color, inherit); }',
       '.eenk-tab.active { background:var(--accent-color-10, rgba(61,102,82,0.16)); color:var(--accent-color, #3d6652); font-weight:600; }',
 
       /* Bounded scrollable story list */
-      '.eenk-list-wrap { max-height:460px; overflow-y:auto; border:1px solid var(--border-color, #504b45); border-radius:8px; background:var(--bg, transparent); }',
-      '.eenk-item { border-bottom:1px solid var(--border-color, #504b45); }',
+      '.eenk-list-wrap { max-height:460px; overflow-y:auto; overflow-x:hidden; max-width:100%; min-width:0; border:1px solid var(--border-color, #504b45); border-radius:8px; background:var(--bg, transparent); }',
+      '.eenk-item { min-width:0; max-width:100%; border-bottom:1px solid var(--border-color, #504b45); }',
       '.eenk-item:last-child { border-bottom:none; }',
-      '.eenk-item-head { display:flex; align-items:center; gap:10px; padding:8px 10px; cursor:pointer; transition:background-color .12s; }',
+      '.eenk-item-head { display:flex; align-items:center; gap:10px; padding:8px 10px; min-width:0; max-width:100%; cursor:pointer; transition:background-color .12s; }',
       '.eenk-item-head:hover { background:var(--card-bg, rgba(128,128,128,0.06)); }',
       '.eenk-thumb { width:52px; height:52px; border-radius:6px; flex-shrink:0; overflow:hidden; border:1px solid var(--border-color, #504b45); background:var(--card-bg, #fff); display:flex; align-items:center; justify-content:center; color:var(--muted-color, #888); font-weight:700; font-size:1.05em; }',
       '.eenk-thumb-lg { width:96px; height:96px; border-radius:8px; font-size:1.6em; }',
       '.eenk-thumb img, .eenk-thumb canvas { width:100%; height:100%; object-fit:cover; display:block; background:#fff; }',
-      '.eenk-main { flex:1 1 0; min-width:0; }',
+      '.eenk-main { flex:1 1 0; min-width:0; overflow:hidden; }',
       '.eenk-title { font-weight:600; font-size:0.9em; color:var(--title-color, inherit); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }',
       '.eenk-item.expanded .eenk-title { white-space:normal; word-break:break-word; }',
-      '.eenk-meta { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-top:2px; font-size:0.78em; color:var(--muted-color, var(--label-color, #888)); }',
-      '.eenk-meta-text { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:100%; }',
+      '.eenk-meta { display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-top:2px; min-width:0; max-width:100%; font-size:0.78em; color:var(--muted-color, var(--label-color, #888)); }',
+      '.eenk-meta-text { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:100%; min-width:0; display:inline-block; }',
       '.eenk-pill { display:inline-block; font-size:0.72em; font-weight:600; padding:1px 6px; border-radius:999px; line-height:1.35; }',
       '.eenk-pill-inst { background:var(--accent-color-10, rgba(61,102,82,0.14)); color:var(--accent-color, #3d6652); }',
       '.eenk-pill-save { background:transparent; border:1px solid var(--info-color, #487690); color:var(--info-color, #487690); }',
@@ -1736,17 +1778,17 @@
       '.eenk-item.expanded .eenk-chev { transform:rotate(180deg); }',
 
       /* Expanded drawer */
-      '.eenk-drawer { display:flex; align-items:flex-start; gap:12px; padding:2px 10px 12px 10px; font-size:0.84em; color:var(--label-color, inherit); }',
-      '.eenk-drawer-body { flex:1 1 0; min-width:0; }',
+      '.eenk-drawer { display:flex; align-items:flex-start; gap:12px; padding:2px 10px 12px 10px; min-width:0; max-width:100%; font-size:0.84em; color:var(--label-color, inherit); }',
+      '.eenk-drawer-body { flex:1 1 0; min-width:0; overflow-wrap:break-word; }',
       '@media (max-width: 420px) { .eenk-thumb-lg { width:72px; height:72px; } }',
-      '.eenk-desc p { margin:0 0 7px 0; line-height:1.45; color:var(--font-color, inherit); }',
+      '.eenk-desc p { margin:0 0 7px 0; line-height:1.45; color:var(--font-color, inherit); overflow-wrap:break-word; }',
       '.eenk-desc p:last-child { margin-bottom:0; }',
-      '.eenk-details-meta { display:flex; flex-wrap:wrap; gap:6px 14px; margin-top:8px; font-size:0.85em; color:var(--muted-color, #888); }',
+      '.eenk-details-meta { display:flex; flex-wrap:wrap; gap:6px 14px; margin-top:8px; min-width:0; overflow-wrap:anywhere; font-size:0.85em; color:var(--muted-color, #888); }',
       '.eenk-details-meta a { color:var(--accent-color, #3d6652); text-decoration:none; }',
       '.eenk-details-meta a:hover { text-decoration:underline; }',
       '.eenk-actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:10px; }',
       '.eenk-empty { padding:16px 12px; text-align:center; font-size:0.86em; color:var(--muted-color, var(--label-color, #777)); }',
-      '.eenk-note { font-size:0.8em; color:var(--muted-color, #888); margin-top:6px; }',
+      '.eenk-note { font-size:0.8em; color:var(--muted-color, #888); margin-top:6px; overflow-wrap:break-word; }',
     ].join('\n');
     document.head.appendChild(style);
   }
@@ -1862,7 +1904,10 @@
       tabCatalog: 'Catalog ({n})',
       tabAll: 'All ({n})',
       catalogOfflineNote:
-        'Catalog offline ({err}). Drop local .eenk files above or tap Refresh when online.',
+        'Catalog offline ({err}). Drop local .eenk or Z-code files above or tap Refresh when online.',
+      captiveUploadTitle: 'File uploads are blocked in this captive portal window',
+      captiveUploadHint:
+        'Keep the CrossPoint Wi-Fi connection ("Use this network as is") and open {url} in Chrome, Safari, or Firefox to upload stories.',
       loadingStories: 'Loading stories…',
       loadingCatalog: 'Loading official eenk catalog…',
       emptyInstalled:
@@ -1914,6 +1959,9 @@
       tabAll: 'Toutes ({n})',
       catalogOfflineNote:
         'Catalogue hors ligne ({err}). Déposez des fichiers .eenk ou Z-code ci-dessus ou cliquez sur Actualiser en ligne.',
+      captiveUploadTitle: 'L\'envoi de fichiers est bloqué dans cette fenêtre de portail captif',
+      captiveUploadHint:
+        'Conservez la connexion Wi-Fi CrossPoint (« Utiliser ce réseau tel quel ») et ouvrez {url} dans Chrome, Safari ou Firefox pour envoyer des histoires.',
       loadingStories: 'Chargement des histoires…',
       loadingCatalog: 'Chargement du catalogue officiel eenk…',
       emptyInstalled:
@@ -1991,13 +2039,19 @@
 
   function mountPlugin(container, api) {
     injectStyles();
+    if (container && container.classList) {
+      container.classList.add('eenk-card');
+    }
     const locale = detectWebLocale(api && api.locale);
     const t = (key, vars) => translate(locale, key, vars);
+    const captivePortal = isCaptivePortalBrowser(api && api.userAgent);
 
     const state = {
       collapsed: false,
       busy: false,
       greedyRunning: false,
+      apMode: false,
+      deviceIp: '',
       filter: 'installed', // installed | catalog | all
       userPickedFilter: false,
       installed: [],
@@ -2032,11 +2086,12 @@
       }
     }
 
+    // Omit `accept` (matching CrossPoint's own file picker): custom extensions
+    // (.eenk, .z1-.z8, .zblorb) are not in Android's MIME registry and get grayed out.
     const fileInput = el('input', {
       type: 'file',
       multiple: 'multiple',
-      accept: '.eenk,.zip,.bin,.media,.epdfont,.z1,.z2,.z3,.z4,.z5,.z7,.z8,.zblorb,.zlb',
-      style: 'display:none',
+      className: 'eenk-file-input',
     });
 
     const summaryEl = el('p', { className: 'eenk-sub', text: t('checkingStories') });
@@ -2548,6 +2603,8 @@
 
     function renderAll() {
       refreshBtn.disabled = state.busy;
+      fileInput.disabled = state.busy;
+      dropZone.classList.toggle('disabled', state.busy);
       renderList();
     }
 
@@ -2808,15 +2865,58 @@
       }
     }
 
-    const dropZone = el(
+    function currentFilesUrl() {
+      if (state.deviceIp) {
+        return 'http://' + state.deviceIp + '/files';
+      }
+      try {
+        if (
+          typeof window !== 'undefined' &&
+          window.location &&
+          /^https?:$/i.test(window.location.protocol) &&
+          window.location.host
+        ) {
+          return window.location.origin + '/files';
+        }
+      } catch (_) {}
+      return 'http://192.168.4.1/files';
+    }
+
+    const captiveNoticeUrlEl = el('code', { text: currentFilesUrl() });
+    const captiveNoticeBodyEl = el('span', {});
+    function updateCaptiveNotice() {
+      captiveNoticeUrlEl.textContent = currentFilesUrl();
+      const parts = t('captiveUploadHint').split('{url}');
+      captiveNoticeBodyEl.replaceChildren();
+      if (parts.length === 2) {
+        captiveNoticeBodyEl.appendChild(document.createTextNode(parts[0]));
+        captiveNoticeBodyEl.appendChild(captiveNoticeUrlEl);
+        captiveNoticeBodyEl.appendChild(document.createTextNode(parts[1]));
+      } else {
+        captiveNoticeBodyEl.textContent = t('captiveUploadHint', { url: currentFilesUrl() });
+      }
+    }
+    updateCaptiveNotice();
+
+    const captiveNoticeEl = el(
       'div',
       {
+        className: 'eenk-notice',
+        role: 'note',
+        style: captivePortal ? '' : 'display:none',
+      },
+      [
+        el('strong', { text: t('captiveUploadTitle') }),
+        captiveNoticeBodyEl,
+      ]
+    );
+
+    const dropZone = el(
+      'label',
+      {
         className: 'eenk-drop',
-        role: 'button',
         tabindex: '0',
-        onClick: () => {
-          if (!state.busy) fileInput.click();
-        },
+        style: captivePortal ? 'display:none' : '',
         onKeydown: (e) => {
           if ((e.key === 'Enter' || e.key === ' ') && !state.busy) {
             e.preventDefault();
@@ -2837,8 +2937,9 @@
         },
       },
       [
+        fileInput,
         el('span', { text: '⬇' }),
-        el('span', {}, [
+        el('span', { className: 'eenk-drop-text' }, [
           el('strong', { text: t('uploadStrong') }),
           document.createTextNode(t('uploadHint')),
         ]),
@@ -2852,9 +2953,25 @@
       }
     });
 
+    async function probeDeviceStatus() {
+      try {
+        const fn = getFetch();
+        const res = await fn('/api/status');
+        if (!res || !res.ok) return;
+        const data = await res.json();
+        if (data && typeof data === 'object') {
+          state.apMode = data.mode === 'AP';
+          if (typeof data.ip === 'string' && data.ip.trim()) {
+            state.deviceIp = data.ip.trim();
+            if (captivePortal) updateCaptiveNotice();
+          }
+        }
+      } catch (_) {}
+    }
+
     const bodyEl = el('div', { className: 'eenk-body' }, [
-      fileInput,
       dropZone,
+      captiveNoticeEl,
       banner,
       el('div', { className: 'eenk-toolbar' }, [tabsEl]),
       listWrapEl,
@@ -2873,6 +2990,7 @@
     );
 
     renderAll();
+    probeDeviceStatus();
     Promise.all([
       refreshInstalled(false).catch(() => {}),
       loadCatalog(false).catch(() => {}),
@@ -2923,6 +3041,7 @@
     I18N_STRINGS,
     detectWebLocale,
     translate,
+    isCaptivePortalBrowser,
     mountPlugin,
   };
 

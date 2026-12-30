@@ -657,7 +657,7 @@ async function run() {
   );
 
   // 13. Z-code & Z-Blorb support (extensions, saves, IFmd + Fspc cover, ZIP, catalog, SD probe)
-  for (const ok of ['a.z1', 'b.z2', 'zork1.z3', 'c.z4', 'ombre.z5', 'd.z7', 'e.z8', 'Galatea.zblorb', 'f.ZLB']) {
+  for (const ok of ['a.z1', 'b.z2', 'zork1.z3', 'c.z4', 'french_demo.z5', 'd.z7', 'e.z8', 'Galatea.zblorb', 'f.ZLB']) {
     assert.strictEqual(plugin.isZStoryFilename(ok), true, 'expected Z story: ' + ok);
   }
   for (const bad of ['arthur.z6', 'story.bin', 'game.ulx', 'readme.txt', 'foo.z9']) {
@@ -809,7 +809,44 @@ async function run() {
   assert.strictEqual(mergedZ[0].isInstalled, true);
   assert.strictEqual(mergedZ[0].saveFile.name, 'save-galatea.sav');
 
-  console.log('  PASS (all plugin.js unit, merge, ENKM thumbnail, Z-code/Blorb, i18n & HTTP contract tests passed)');
+  // 13. Captive portal mini-browser detection (Android WebView, iOS/macOS CNA vs full browsers)
+  assert.strictEqual(
+    plugin.isCaptivePortalBrowser(
+      'Mozilla/5.0 (Linux; Android 15; Pixel 8 Build/AP3A; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/130.0.0.0 Mobile Safari/537.36'
+    ),
+    true
+  );
+  assert.strictEqual(
+    plugin.isCaptivePortalBrowser(
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148'
+    ),
+    true
+  );
+  assert.strictEqual(
+    plugin.isCaptivePortalBrowser('CaptiveNetworkSupport-450 wispr'),
+    true
+  );
+  assert.strictEqual(
+    plugin.isCaptivePortalBrowser(
+      'Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36'
+    ),
+    false
+  );
+  assert.strictEqual(
+    plugin.isCaptivePortalBrowser(
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1'
+    ),
+    false
+  );
+  assert.strictEqual(
+    plugin.isCaptivePortalBrowser(
+      'Mozilla/5.0 (X11; Linux x86_64; rv:131.0) Gecko/20100101 Firefox/131.0'
+    ),
+    false
+  );
+  assert.strictEqual(plugin.isCaptivePortalBrowser(''), false);
+
+  console.log('  PASS (all plugin.js unit, merge, ENKM thumbnail, Z-code/Blorb, i18n, captive portal & HTTP contract tests passed)');
 }
 
 run().catch((err) => {
