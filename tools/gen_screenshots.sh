@@ -67,11 +67,11 @@ run_snap() {
   local out_png="$3"
   local net_root="${4:-}"
   if [[ -n "$net_root" ]]; then
-    printf "%s" "$keys" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
+    printf "%s" "$keys" | DESSEN_LOCALE=en DESSEN_SEED=42 DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
       DESSEN_FS_ROOT="$fs_root" DESSEN_NET_ROOT="$net_root" \
       DESSEN_SNAPSHOT="$out_png" "$RUNNER" "$APP" >/dev/null
   else
-    printf "%s" "$keys" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
+    printf "%s" "$keys" | DESSEN_LOCALE=en DESSEN_SEED=42 DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
       DESSEN_FS_ROOT="$fs_root" \
       DESSEN_SNAPSHOT="$out_png" "$RUNNER" "$APP" >/dev/null
   fi
@@ -101,43 +101,43 @@ echo "Generating screenshots in $OUT_DIR (480x800)..."
 # 1. Reader — PSYPHON with custom Quantico + Quantico-italic .epdfont, halftoned
 #    previous turn, and active choice selection. Also creates save-psyphon.sav so
 #    subsequent Library shots show the "In progress" badge.
-echo "  [1/11] reader_psyphon.png"
+echo "  [1/14] reader_psyphon.png"
 run_snap "nncccncc" "$LIB_FS" "$OUT_DIR/reader_psyphon.png"
 rm -f "$LIB_FS/app/active_story"
 
 # 2. Story Library — 1-bit ENKM thumbnails, neubrutalist card selection, "In progress" badge.
-echo "  [2/11] library.png"
+echo "  [2/14] library.png"
 run_snap "nn" "$LIB_FS" "$OUT_DIR/library.png"
 
 # 3. Reader — The Intercept with custom SpecialElite typewriter .epdfont, inline ENKM
 #    illustration, and choices revealed (2nd choice highlighted).
-echo "  [3/11] reader_intercept.png"
+echo "  [3/14] reader_intercept.png"
 run_snap "nnnnccn" "$LIB_FS" "$OUT_DIR/reader_intercept.png"
 rm -f "$LIB_FS/app/active_story" "$LIB_FS/app/save-the_intercept.sav"
 
 # 4. Reader — Love is like sinking into a pinpoint black hole with bundled Literata serif font
 #    (serif-small, including italic emphasis) and choices revealed.
-echo "  [4/11] reader_serif.png"
+echo "  [4/14] reader_serif.png"
 run_snap "ncccn" "$LIB_FS" "$OUT_DIR/reader_serif.png"
 rm -f "$LIB_FS/app/active_story" "$LIB_FS/app/save-love.sav"
 
 # 5. Story Menu — centered neubrutalist modal over halftoned reader backdrop + battery status bar.
-echo "  [5/11] story_menu.png"
+echo "  [5/14] story_menu.png"
 run_snap "ncccC" "$LIB_FS" "$OUT_DIR/story_menu.png"
 rm -f "$LIB_FS/app/active_story" "$LIB_FS/app/save-love.sav"
 
-# 6. Settings modal — Use story font / Default font toggles over halftoned reader backdrop.
+# 6. Settings modal — Use story font / Default font / Font size toggles over halftoned reader backdrop.
 #    Story Menu items: [0: Resume Story, 1: Restart Story, 2: Settings, 3: Back to Library].
-echo "  [6/11] settings.png"
+echo "  [6/14] settings.png"
 run_snap "ncccCnnc" "$LIB_FS" "$OUT_DIR/settings.png"
 rm -f "$LIB_FS/app/active_story" "$LIB_FS/app/save-love.sav"
 
 # 7. About & Help modal — QR code + installation overview over halftoned Library.
-echo "  [7/11] about_help.png"
+echo "  [7/14] about_help.png"
 run_snap "Cnnc" "$LIB_FS" "$OUT_DIR/about_help.png"
 
 # 8. Empty Library — onboarding state with "Browse Story Catalog" CTA.
-echo "  [8/11] library_empty.png"
+echo "  [8/14] library_empty.png"
 EMPTY_FS="$STAGING/empty"
 mkdir -p "$EMPTY_FS/app"
 run_snap "" "$EMPTY_FS" "$OUT_DIR/library_empty.png"
@@ -160,26 +160,56 @@ cp "$FONTS_DIR"/*.epdfont "$CAT_FS/app/fonts/"
 cp "$STORY_SRC/love"/* "$CAT_FS/stories/love/"
 
 # 9. Built-in Story Catalog list — Page 1 with 1-bit cover thumbnails and Installed badge.
-echo "  [9/11] catalog_list.png"
+echo "  [9/14] catalog_list.png"
 run_snap "Cc" "$CAT_FS" "$OUT_DIR/catalog_list.png" "$NET_FS"
 
 # 10. Built-in Story Catalog detail — The Intercept (148x148 1-bit cover, synopsis, Install CTA).
-echo "  [10/11] catalog_detail.png"
+echo "  [10/14] catalog_detail.png"
 run_snap "Ccnnc" "$CAT_FS" "$OUT_DIR/catalog_detail.png" "$NET_FS"
 
 # 11. Chapter / checkpoint rewind modal (using bundled checkpoints_demo fixture).
-echo "  [11/11] checkpoints_rewind.png"
+echo "  [11/14] checkpoints_rewind.png"
 CP_FS="$STAGING/cp"
 mkdir -p "$CP_FS/stories/checkpoints_demo" "$CP_FS/app/fonts"
 cp "$FONTS_DIR"/*.epdfont "$CP_FS/app/fonts/"
 cp "$ROOT/test/fixtures/checkpoints_demo/story.bin" "$CP_FS/stories/checkpoints_demo/"
 # Advance through Act I and Act II to record both named chapters, then open "Rewind to..."
-printf "cccccc" | DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
+printf "cccccc" | DESSEN_LOCALE=en DESSEN_SEED=42 DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
   DESSEN_FS_ROOT="$CP_FS" "$RUNNER" "$APP" >/dev/null
 run_snap "Cnnc" "$CP_FS" "$OUT_DIR/checkpoints_rewind.png"
 
+# Stage Z-machine fixture (MIT-licensed Zork I + bundled Literata serif-small font).
+Z_FS="$STAGING/zmachine"
+mkdir -p "$Z_FS/stories/zork1" "$Z_FS/app/fonts"
+cp "$FONTS_DIR"/*.epdfont "$Z_FS/app/fonts/"
+cp "$ROOT/test/fixtures/zork1.z3" "$Z_FS/stories/zork1/"
+printf "custom_fonts=1\ndefault_font=serif\nfont_size=small\n" > "$Z_FS/app/settings.ini"
+
+# 12. Z-Machine — West of House after `open mailbox` showing halftoned turn history,
+#     tappable dashed-underlined prose words, Smart Strip, and the MOVE compass deck.
+echo "  [12/14] zmachine_move.png"
+run_snap $'ct150,510;open mailbox\nt450,510;' "$Z_FS" "$OUT_DIR/zmachine_move.png"
+rm -f "$Z_FS/app/active_story" "$Z_FS/app/save-zork1.sav"
+
+# 13. Z-Machine — reading the iconic Zork I leaflet with the ACT verbs & prepositions deck.
+echo "  [13/14] zmachine_actions.png"
+run_snap $'ct150,510;open mailbox\nt450,510;t150,510;take leaflet\nt450,510;t150,510;read leaflet\nt450,510;t180,590;' \
+  "$Z_FS" "$OUT_DIR/zmachine_actions.png"
+rm -f "$Z_FS/app/active_story" "$Z_FS/app/save-zork1.sav"
+
+# 14. Z-Machine — Kitchen (live score 10) after `open sack`, composing `> take_` with
+#     grammar-aware Smart Strip noun suggestions and the WORDS dictionary palette.
+#     Split into two runs (walk to Kitchen -> Quetzal auto-save -> resume) for generous 1 MiB heap headroom.
+echo "  [14/14] zmachine_words.png"
+printf "custom_fonts=1\ndefault_font=sans\nfont_size=small\n" > "$Z_FS/app/settings.ini"
+printf "ct150,510;n\nt450,510;t150,510;e\nt450,510;t150,510;open window\nt450,510;t150,510;in\nt450,510;b" | \
+  DESSEN_LOCALE=en DESSEN_SEED=42 DESSEN_PSRAM=1 DESSEN_BOARD=both DESSEN_SCREEN=480x800 \
+  DESSEN_FS_ROOT="$Z_FS" "$RUNNER" "$APP" >/dev/null
+printf "custom_fonts=1\ndefault_font=serif\nfont_size=small\n" > "$Z_FS/app/settings.ini"
+run_snap $'ct150,510;open sack\nt450,510;t60,553;t300,590;' "$Z_FS" "$OUT_DIR/zmachine_words.png"
+
 echo ""
-echo "Generated 11 e-ink screenshots in $OUT_DIR:"
+echo "Generated 14 e-ink screenshots in $OUT_DIR:"
 ls -lh "$OUT_DIR"/*.png
 echo ""
 echo "Tip: run 'git diff docs/screenshots/' or inspect the PNGs to verify visual changes."

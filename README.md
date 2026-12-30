@@ -47,6 +47,18 @@
   </tr>
 </table>
 
+### Z-Machine Parser Interactive Fiction
+
+On touchscreen PSRAM readers, **eenk** plays classic Z-machine parser games (`.z1`–`.z5`, `.z7`, `.z8`, `.zblorb`/`.zlb`) with tappable underlined prose words, a grammar-aware Smart Strip, and a four-tab e-ink control deck (`MOVE`, `ACT`, `WORDS`, `HIST`).
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/screenshots/zmachine_move.png" alt="Zork I at West of House with halftoned turn history, tappable underlined prose words, Smart Strip, and MOVE compass deck" width="240" /><br /><sub><b>Compass Deck &amp; Tappable Prose</b></sub></td>
+    <td align="center"><img src="docs/screenshots/zmachine_actions.png" alt="Zork I reading the leaflet with the ACT verbs and prepositions deck" width="240" /><br /><sub><b>Verbs &amp; Prepositions Deck</b></sub></td>
+    <td align="center"><img src="docs/screenshots/zmachine_words.png" alt="Zork I in the Kitchen composing a command with live score, grammar-aware Smart Strip suggestions, and the WORDS dictionary palette" width="240" /><br /><sub><b>Smart Strip &amp; Contextual Words</b></sub></td>
+  </tr>
+</table>
+
 ### Built-in Wi-Fi Story Catalog
 
 <table>
@@ -101,8 +113,9 @@ For hardware/PSRAM details, renderer architecture, building from source, running
 
 ## Credits
 
-- **[eenk](https://github.com/t0mg/eenk)** — provides `EenkCore` (shared story metadata, markup, paging, save/checkpoint, and package planning engine).
+- **[eenk](https://github.com/t0mg/eenk)** — provides `EenkCore` and `EenkZCore` (shared Ink and Z-machine story engines).
 - **[inkle](https://www.inklestudios.com/ink/)** — creators of the Ink narrative scripting language (and *PSYPHON* & *The Intercept*, featured in the screenshots alongside *Love is like sinking into a pinpoint black hole* by Anthony W. Eichenlaub, *Let That SINK In!* by Holly Maley, and *Row, Row, Row* by John Hedge).
+- **Infocom / *Zork I*** — featured in the Z-machine screenshots (MIT-licensed release; see [`test/fixtures/zork1.LICENSE.txt`](test/fixtures/zork1.LICENSE.txt)). *Zork* and *Infocom* are registered trademarks of Activision Publishing, Inc. / Microsoft.
 - **[inkcpp](https://github.com/jbenda/inkcpp/)** — C++ runtime for compiled Ink stories.
 - **[Free-Ink / dessen](https://github.com/Free-Ink/dessen)** & **[freeink-sdk](https://github.com/Free-Ink/freeink-sdk)** — sandboxed RV32IM runtime and e-ink SDK powering native CrossPoint apps.
 - **[CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader)** & **[CrossPoint Plugin Hub](https://github.com/crosspoint-reader/crosspoint-plugin-hub)** — open-source e-reader firmware, WebUI, and community plugin ecosystem.

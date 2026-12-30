@@ -126,7 +126,7 @@ make size
 
 ### Golden Screenshots
 
-`make screenshots` runs [`tools/gen_screenshots.sh`](../tools/gen_screenshots.sh) against the desktop `dessen` runner (`480x800`, using offline sample stories and `catalog.json` from `deps/eenk/docs/`) and regenerates all 11 e-ink PNGs in [`docs/screenshots/`](screenshots/) while preserving `webui_story_manager.png`.
+`make screenshots` runs [`tools/gen_screenshots.sh`](../tools/gen_screenshots.sh) against the desktop `dessen` runner (`480x800`, using offline sample stories and `catalog.json` from `deps/eenk/docs/` plus bundled fixtures in `test/fixtures/`) and regenerates all 14 e-ink PNGs in [`docs/screenshots/`](screenshots/) while preserving `webui_story_manager.png`.
 
 After UI changes, run `make screenshots` and check `git diff docs/screenshots/` to verify visual changes.
 
