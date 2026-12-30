@@ -2,7 +2,7 @@
 
 **Play free interactive fiction stories on your e-reader.**
 
-**eenk** brings [Ink](https://www.inklestudios.com/ink/) interactive fiction (branching narrative games) to e-paper readers running [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader). This project is a [dessen](https://github.com/Free-Ink/dessen) app port of the [standalone eenk firmware](https://github.com/t0mg/eenk).
+**eenk** brings [Ink](https://www.inklestudios.com/ink/) and **Z-machine** (`.z1`–`.z5`, `.z7`, `.z8`, `.zblorb`/`.zlb`) interactive fiction to e-paper readers running [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader). This project is a [dessen](https://github.com/Free-Ink/dessen) app port of the [standalone eenk firmware](https://github.com/t0mg/eenk).
 
 > [!IMPORTANT]
 > **Requirements**

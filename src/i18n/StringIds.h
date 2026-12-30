@@ -144,7 +144,24 @@ namespace eenk_dsn {
   X(CAT_ERR_READ_ARCHIVE) \
   X(CAT_ERR_UNPACK_FAILED) \
   X(CAT_ERR_WRITE_FILE_FMT) \
-  X(UNTITLED_STORY)
+  X(UNTITLED_STORY) \
+  /* Z-machine parser player */ \
+  X(Z_TAB_MOVE) \
+  X(Z_TAB_ACTIONS) \
+  X(Z_TAB_WORDS) \
+  X(Z_TAB_HISTORY) \
+  X(Z_BTN_CONTINUE) \
+  X(Z_CHAR_PROMPT) \
+  X(Z_PROMPT_PLACEHOLDER) \
+  X(Z_KB_PROMPT) \
+  X(Z_MENU_UNDO) \
+  X(Z_MENU_SCORE_TURNS_FMT) \
+  X(Z_NOTE_UNDID) \
+  X(Z_NOTE_RESUMED) \
+  X(Z_TOUCH_REQUIRED_TITLE) \
+  X(Z_TOUCH_REQUIRED_MSG) \
+  X(CAT_STATUS_FREE_ZCODE) \
+  X(CAT_CARD_INSTALL_ZCODE)
 // clang-format on
 
 enum class StrId : uint16_t {

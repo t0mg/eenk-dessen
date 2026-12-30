@@ -14,6 +14,7 @@
 DESSEN_DIR  ?= deps/dessen
 FREEINK_SDK ?= deps/freeink-sdk
 EENK_DIR    ?= deps/eenk
+EENK_ZCORE_DIR ?= $(EENK_DIR)/lib/EenkZCore
 INKCPP_DIR  ?= deps/inkcpp
 
 # Guest memory size in bytes:
@@ -54,7 +55,7 @@ endif
 OUT := build
 
 # Common RV32IM freestanding flags (no compressed instructions, no hardware float, no relax)
-ARCH_FLAGS := -march=rv32im -mabi=ilp32 -mno-relax
+ARCH_FLAGS := -march=rv32im -mabi=ilp32 -mno-relax -msave-restore
 OPT_FLAGS  := -Os -ffunction-sections -fdata-sections \
               -fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables \
               -fno-tree-loop-distribute-patterns -fno-isolate-erroneous-paths-dereference
@@ -63,6 +64,7 @@ INCLUDES := -Isrc \
             -I$(DESSEN_DIR)/sdk \
             -I$(FREEINK_SDK)/libs/book/FreeInkBook/include \
             -I$(EENK_DIR)/lib/EenkCore/src \
+            -I$(EENK_ZCORE_DIR)/src \
             -I$(EENK_DIR)/lib/Utf8/src \
             -I$(INKCPP_DIR) \
             -I$(INKCPP_DIR)/inkcpp/include \
@@ -100,6 +102,7 @@ APP_CXX_SRCS := $(wildcard src/*.cpp) $(wildcard src/i18n/*.cpp) $(wildcard src/
 
 MINIZ_SRC     := $(FREEINK_SDK)/libs/book/FreeInkBook/src/vendor/miniz_impl.c
 EENKCORE_SRCS := $(wildcard $(EENK_DIR)/lib/EenkCore/src/eenk/*.cpp)
+EENKZ_SRCS    := $(wildcard $(EENK_ZCORE_DIR)/src/eenk/*.cpp)
 UTF8_SRCS     := $(EENK_DIR)/lib/Utf8/src/Utf8.cpp
 
 INKCPP_SRCS := $(wildcard $(INKCPP_DIR)/inkcpp/*.cpp) \
@@ -109,6 +112,7 @@ OBJS := $(patsubst %.S,$(OUT)/obj/%.o,$(APP_ASM_SRCS)) \
         $(patsubst %.cpp,$(OUT)/obj/%.o,$(APP_CXX_SRCS)) \
         $(OUT)/obj/miniz/miniz_impl.o \
         $(patsubst $(EENK_DIR)/%.cpp,$(OUT)/obj/eenk/%.o,$(EENKCORE_SRCS)) \
+        $(patsubst $(EENK_ZCORE_DIR)/%.cpp,$(OUT)/obj/eenkz/%.o,$(EENKZ_SRCS)) \
         $(patsubst $(EENK_DIR)/%.cpp,$(OUT)/obj/eenk/%.o,$(UTF8_SRCS)) \
         $(patsubst $(INKCPP_DIR)/%.cpp,$(OUT)/obj/inkcpp/%.o,$(INKCPP_SRCS))
 
@@ -137,6 +141,10 @@ $(OUT)/obj/miniz/miniz_impl.o: $(MINIZ_SRC)
 $(OUT)/obj/eenk/%.o: $(EENK_DIR)/%.cpp $(DESSEN_DIR)/sdk/dessen_calls.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -DINKCPP_NO_STD -DINKCPP_NO_RTTI -DINKCPP_NO_EXCEPTIONS -DPLATFORM_ESP32 -c $< -o $@
+
+$(OUT)/obj/eenkz/%.o: $(EENK_ZCORE_DIR)/%.cpp $(DESSEN_DIR)/sdk/dessen_calls.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(OUT)/obj/inkcpp/%.o: $(INKCPP_DIR)/%.cpp
 	@mkdir -p $(dir $@)

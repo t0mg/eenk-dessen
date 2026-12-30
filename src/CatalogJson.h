@@ -35,6 +35,7 @@ struct CatalogEntry {
   std::string actionLabel;
   std::string expectedFolder;
   std::vector<std::string> aliasFolders;
+  bool isZCode = false;
   bool installed = false;
 
   // On-device 1-bit thumbnail (either local .media @thumbnail or dsn_image_convert BMP cache)

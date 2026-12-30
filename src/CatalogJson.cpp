@@ -5,6 +5,7 @@
 #include <cstring>
 
 #include <eenk/EenkPackage.h>
+#include <eenk/EenkZBlorb.h>
 
 namespace eenk_dsn {
 
@@ -444,8 +445,10 @@ bool parseCatalogJson(const char* json, size_t len, std::vector<CatalogEntry>& o
     entry.slug = slug;
     std::string rawDesc;
     std::string rawThumb;
+    std::string rawFormat;
     std::string actionHref;
     std::vector<std::string> rawFiles;
+    std::vector<std::string> rawZCodeFiles;
 
     if (!cur.consume('}')) {
       for (;;) {
@@ -462,13 +465,16 @@ bool parseCatalogJson(const char* json, size_t len, std::vector<CatalogEntry>& o
           if (!cur.parseString(entry.website)) return false;
         } else if (key == "thumbnail") {
           if (!cur.parseString(rawThumb)) return false;
-        } else if (key == "files") {
+        } else if (key == "format") {
+          if (!cur.parseString(rawFormat)) return false;
+        } else if (key == "files" || key == "zcode_files") {
+          auto& destList = (key == "zcode_files") ? rawZCodeFiles : rawFiles;
           if (!cur.consume('[')) return false;
           if (!cur.consume(']')) {
             for (;;) {
               std::string f;
               if (!cur.parseString(f)) return false;
-              rawFiles.push_back(std::move(f));
+              destList.push_back(std::move(f));
               if (cur.consume(',')) continue;
               if (!cur.consume(']')) return false;
               break;
@@ -510,22 +516,45 @@ bool parseCatalogJson(const char* json, size_t len, std::vector<CatalogEntry>& o
       entry.thumbnailUrl = resolveCatalogUrl(kCatalogBaseUrl, rawThumb);
     }
 
+    const std::string fmtLower = asciiLower(trimWs(rawFormat));
+    if (fmtLower == "zcode" || fmtLower == "z-code" || fmtLower == "zblorb") {
+      entry.isZCode = true;
+    }
+
     entry.expectedFolder = eenk::folderNameFromTitle(entry.title.c_str(), entry.slug.c_str());
     pushUnique(entry.aliasFolders, entry.expectedFolder);
     pushUnique(entry.aliasFolders, eenk::folderNameFromTitle(entry.slug.c_str(), nullptr));
 
-    if (!rawFiles.empty()) {
+    const auto& chosenFiles = !rawZCodeFiles.empty() ? rawZCodeFiles : rawFiles;
+    if (!rawZCodeFiles.empty()) {
+      entry.isZCode = true;
+    }
+
+    if (!chosenFiles.empty()) {
       entry.installType = CatalogInstallType::Files;
-      for (const auto& rf : rawFiles) {
-        entry.fileUrls.push_back(resolveCatalogUrl(kCatalogBaseUrl, rf));
+      for (const auto& rf : chosenFiles) {
+        const std::string resolved = resolveCatalogUrl(kCatalogBaseUrl, rf);
+        const size_t q = resolved.find('?');
+        const std::string clean = (q == std::string::npos) ? resolved : resolved.substr(0, q);
+        const size_t sl = clean.find_last_of('/');
+        const std::string base = (sl == std::string::npos) ? clean : clean.substr(sl + 1);
+        if (eenk::isZStoryFilename(base.c_str())) {
+          entry.isZCode = true;
+          const size_t dot = base.find_last_of('.');
+          if (dot != std::string::npos && dot > 0) {
+            pushUnique(entry.aliasFolders,
+                       eenk::folderNameFromTitle(base.substr(0, dot).c_str(), nullptr));
+          }
+        }
+        entry.fileUrls.push_back(resolved);
       }
       // Capture upstream folder name (e.g. "love") for matching manually-copied stories.
-      const size_t lastSlash = rawFiles[0].find_last_of('/');
+      const size_t lastSlash = chosenFiles[0].find_last_of('/');
       if (lastSlash != std::string::npos && lastSlash > 0) {
-        const size_t prevSlash = rawFiles[0].find_last_of('/', lastSlash - 1);
+        const size_t prevSlash = chosenFiles[0].find_last_of('/', lastSlash - 1);
         const std::string parent = (prevSlash == std::string::npos)
-                                       ? rawFiles[0].substr(0, lastSlash)
-                                       : rawFiles[0].substr(prevSlash + 1, lastSlash - prevSlash - 1);
+                                       ? chosenFiles[0].substr(0, lastSlash)
+                                       : chosenFiles[0].substr(prevSlash + 1, lastSlash - prevSlash - 1);
         if (!parent.empty() && parent != ".." && parent != ".") {
           pushUnique(entry.aliasFolders, eenk::folderNameFromTitle(parent.c_str(), nullptr));
         }

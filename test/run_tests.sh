@@ -562,4 +562,90 @@ PY
   echo "  PASS"
 fi
 
+# 14. Z-machine story-language auto-detection & French UTF-8/ZSCII support (synthetic french_demo.z5)
+if [[ -f "$ROOT/test/fixtures/french_demo/french_demo.z5" ]]; then
+  echo "[test 14] Z-machine French i18n (french_demo.z5 auto-detect, custom Unicode table, elisions, palettes)..."
+  ZFR_STG="$STAGING/z_fr"
+  rm -rf "$ZFR_STG" && mkdir -p "$ZFR_STG/eenk" "$ZFR_STG/app/fonts"
+  cp "$ROOT/test/fixtures/french_demo/french_demo.z5" "$ZFR_STG/eenk/"
+  cp "$PLUGIN_DIR/fonts"/*.epdfont "$ZFR_STG/app/fonts/"
+  printf "custom_fonts=1\ndefault_font=serif\nfont_size=small\n" > "$ZFR_STG/app/settings.ini"
+
+  # Run with EN UI locale to prove palette language follows the story dictionary (lang=fr),
+  # submit an accented French command via KB ("examiner boîte" -> inserts into cmd bar -> tap [↵] at 448,515)
+  # and open ACT tab!
+  zfr_out="$(printf "ct150,515;examiner boîte\nt448,515;t180,598;b" | DESSEN_LOCALE=en DESSEN_PSRAM=1 \
+    DESSEN_BOARD=both DESSEN_SCREEN=480x800 DESSEN_SEED=42 \
+    DESSEN_FS_ROOT="$ZFR_STG" "$RUNNER" "$APP")"
+  grep -q "lang=fr" <<< "$zfr_out" || { echo "FAIL: french_demo.z5 did not auto-detect lang=fr"; exit 1; }
+  grep -q "role=smart val=prendre" <<< "$zfr_out" || { echo "FAIL: missing French Smart Strip verb prendre"; exit 1; }
+  grep -q "role=move val=regarder" <<< "$zfr_out" || { echo "FAIL: missing French MOVE look command regarder"; exit 1; }
+  grep -q "role=verb val=examiner" <<< "$zfr_out" || { echo "FAIL: missing French ACT verb examiner"; exit 1; }
+  grep -q "prose_word.*| atelier" <<< "$zfr_out" || { echo "FAIL: French elision 'L'atelier' was not recognized as interactive prose word"; exit 1; }
+  grep -q "ordinateur" <<< "$zfr_out" || { echo "FAIL: accented command 'examiner boîte' did not parse via custom Unicode table in VM"; exit 1; }
+  [[ -f "$ZFR_STG/app/save-french_demo.sav" ]] || { echo "FAIL: per-turn Quetzal save-french_demo.sav was not persisted"; exit 1; }
+  echo "  PASS"
+fi
+
+# 15. Buttons-only PSRAM board (X4 Classic) cleanly guards Z-machine stories
+if [[ -f "$ROOT/test/fixtures/zork1.z3" ]]; then
+  echo "[test 15] Z-machine touch-required guard on buttons-only board (X4 Classic)..."
+  ZBTN_STG="$STAGING/z_btn"
+  rm -rf "$ZBTN_STG" && mkdir -p "$ZBTN_STG/stories/zork1"
+  cp "$ROOT/test/fixtures/zork1.z3" "$ZBTN_STG/stories/zork1/"
+  # Select zork1 (c) -> Touch Required modal appears -> dismiss (c) -> exit Library (b)
+  zbtn_out="$(printf "ccb" | DESSEN_LOCALE=en DESSEN_PSRAM=1 DESSEN_BOARD=buttons \
+    DESSEN_SCREEN=480x800 DESSEN_FS_ROOT="$ZBTN_STG" "$RUNNER" "$APP")"
+  grep -q "TOUCH REQUIRED" <<< "$zbtn_out" || { echo "FAIL: missing TOUCH REQUIRED modal on buttons-only board"; exit 1; }
+  grep -q "touchscreen" <<< "$zbtn_out" || { echo "FAIL: missing touch explanation in modal"; exit 1; }
+  echo "  PASS"
+fi
+
+# 16. Z-Blorb streaming IFmd metadata in Library + Z-code Catalog install (zcode_files)
+if [[ -f "$ROOT/test/fixtures/zork1.z3" ]]; then
+  echo "[test 16] Z-Blorb IFmd Library metadata & Z-code Catalog (zcode_files) install..."
+  ZCAT_STG="$STAGING/z_cat"
+  ZNET_STG="$STAGING/z_net"
+  rm -rf "$ZCAT_STG" "$ZNET_STG"
+  mkdir -p "$ZCAT_STG/stories" "$ZNET_STG/t0mg.github.io/eenk/assets/zcode"
+
+  # Build a compact valid Z-Blorb wrapping zork1.z3 with IFmd title + author
+  python3 - "$ROOT/test/fixtures/zork1.z3" "$ZNET_STG/t0mg.github.io/eenk/assets/zcode/zork1.zblorb" <<'PY'
+import struct, sys
+zcod = open(sys.argv[1], "rb").read()
+xml = (b'<?xml version="1.0"?><ifindex><story>'
+       b'<bibliographic><title>Zork I: Underground</title><author>Infocom</author></bibliographic>'
+       b'</story></ifindex>')
+def chunk(cid, data):
+    pad = b"\x00" if (len(data) & 1) else b""
+    return cid + struct.pack(">I", len(data)) + data + pad
+c_zcod = chunk(b"ZCOD", zcod)
+c_ifmd = chunk(b"IFmd", xml)
+body = b"IFRS" + c_zcod + c_ifmd
+open(sys.argv[2], "wb").write(b"FORM" + struct.pack(">I", len(body)) + body)
+PY
+
+  cat > "$ZNET_STG/t0mg.github.io/eenk/catalog.json" <<'JSON'
+{
+  "zork1": {
+    "title": "Zork I: Underground",
+    "author": "Infocom",
+    "description": "The Great Underground Empire.",
+    "zcode_files": ["../assets/zcode/zork1.zblorb"],
+    "action": { "label": "Requires eenk v0.2+", "href": "https://ifdb.org/" }
+  }
+}
+JSON
+
+  # Empty library -> Confirm opens Catalog -> Confirm opens detail -> Confirm installs Z-Blorb -> OK (c) -> Back (b) -> Back to Library (b) -> Exit (b)
+  zcat_out="$(printf "ccccbbb" | DESSEN_LOCALE=en DESSEN_PSRAM=1 DESSEN_BOARD=both \
+    DESSEN_SCREEN=480x800 DESSEN_FS_ROOT="$ZCAT_STG" DESSEN_NET_ROOT="$ZNET_STG" \
+    "$RUNNER" "$APP")"
+  grep -q "Install (Z-Code)" <<< "$zcat_out" || { echo "FAIL: missing Z-Code card label in catalog"; exit 1; }
+  grep -q "Free download (Z-Machine)" <<< "$zcat_out" || { echo "FAIL: missing Z-Code detail status in catalog"; exit 1; }
+  grep -q "Zork I: Underground" <<< "$zcat_out" || { echo "FAIL: Z-Blorb IFmd title missing in Library after install"; exit 1; }
+  grep -q "Infocom" <<< "$zcat_out" || { echo "FAIL: Z-Blorb IFmd author missing in Library after install"; exit 1; }
+  echo "  PASS"
+fi
+
 echo "All eenk-dessen tests passed!"

@@ -16,6 +16,7 @@ namespace eenk_dsn {
 struct StoryEntry {
   std::string binPath;
   std::string mediaPath;
+  std::string cachedThumbBmpPath;
   std::string title;
   std::string author;
   std::string fontStem;
@@ -25,6 +26,7 @@ struct StoryEntry {
   uint16_t thumbH = 0;
   bool hasMedia = false;
   bool hasSave = false;
+  bool isZCode = false;
 };
 
 // Scans /stories/ (and /eenk/ as fallback) for compiled .bin Ink stories and

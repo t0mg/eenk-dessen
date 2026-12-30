@@ -75,9 +75,6 @@ class StoryPlayer {
 
   bool runStoryMenu(const dsn_device_info& dev);
   bool runChapterPicker(const dsn_device_info& dev, neu::ModalBounds& bounds);
-  bool runConfirmDialog(const dsn_device_info& dev, const char* title,
-                        const std::string& message, const char* confirmLabel,
-                        neu::ModalBounds& bounds) const;
 
   void pageForward(const dsn_device_info& dev);
   void pageBackward(const dsn_device_info& dev);

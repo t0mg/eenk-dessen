@@ -798,6 +798,7 @@ int EpdFontFamilyBlitter::measureRuns(const std::vector<eenk::StyledRun>& runs) 
   return total;
 }
 
+__attribute__((optimize("O2")))
 void EpdFontFamilyBlitter::blitGlyphToCanvas(const EpdFontFace& face, const EpdFontFace::Glyph& g,
                                              int cursorX, int baselineY, bool synthBold,
                                              bool synthItalic, int canvasW, int canvasH,
@@ -820,7 +821,28 @@ void EpdFontFamilyBlitter::blitGlyphToCanvas(const EpdFontFace& face, const EpdF
     uint8_t* dstRow = _lineCanvas.data() + dstY * canvasStride;
     const uint8_t* srcRow = srcBase + gy * g.stride;
 
-    auto orRowAt = [&](int dstX) {
+    auto orRowAt = [&](int dstX) __attribute__((always_inline)) {
+      if (dstX >= 0 && dstX + (g.stride << 3) <= canvasW) {
+        const int db0 = dstX >> 3;
+        const int bit = dstX & 7;
+        if (bit == 0) {
+          for (int sb = 0; sb < g.stride; ++sb) {
+            dstRow[db0 + sb] |= srcRow[sb];
+          }
+        } else {
+          const int rshift = bit;
+          const int lshift = 8 - bit;
+          for (int sb = 0; sb < g.stride; ++sb) {
+            const uint8_t b = srcRow[sb];
+            if (!b) continue;
+            dstRow[db0 + sb] |= static_cast<uint8_t>(b >> rshift);
+            if (db0 + sb + 1 < canvasStride) {
+              dstRow[db0 + sb + 1] |= static_cast<uint8_t>(b << lshift);
+            }
+          }
+        }
+        return;
+      }
       for (int sb = 0; sb < g.stride; ++sb) {
         const uint8_t b = srcRow[sb];
         if (!b) continue;

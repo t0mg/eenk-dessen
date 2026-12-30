@@ -1,7 +1,7 @@
 {
   "name": "eenk",
   "title": "eenk",
-  "description": "Play Ink interactive fiction stories with custom fonts, illustrations, and a built-in Story Catalog.",
+  "description": "Play Ink and Z-machine (.z1–.z8, .zblorb) interactive fiction stories with custom fonts, illustrations, and a built-in Story Catalog.",
   "author": "t0mg",
   "version": "0.1.0",
   "mount": "files",

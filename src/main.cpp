@@ -8,7 +8,10 @@
 #include "PerfLog.h"
 #include "StoryLibrary.h"
 #include "StoryPlayer.h"
+#include "ZStoryPlayer.h"
 #include "i18n/I18n.h"
+
+#include <eenk/EenkZBlorb.h>
 
 extern "C" {
 #include "dessen.h"
@@ -43,7 +46,10 @@ int main(void) {
   std::string resumePath = eenk_dsn::loadActiveStory();
   if (!resumePath.empty()) {
     eenk_dsn::PerfLog::logf("AUTO_RESUME path=%s", resumePath.c_str());
-    {
+    if (eenk::isZStoryFilename(resumePath.c_str())) {
+      auto zplayer = std::make_unique<eenk_dsn::ZStoryPlayer>();
+      zplayer->run(dev, resumePath, settings, /*isResume=*/true);
+    } else {
       auto player = std::make_unique<eenk_dsn::StoryPlayer>();
       player->run(dev, resumePath, settings, /*isResume=*/true);
     }
@@ -66,9 +72,12 @@ int main(void) {
     const std::string storyPath = library.entries()[static_cast<size_t>(chosen)].binPath;
     eenk_dsn::saveActiveStory(storyPath);
 
-    // Heap-allocate StoryPlayer so it stays off the stack and releases all story,
+    // Heap-allocate player so it stays off the stack and releases all story,
     // font, and runner memory immediately upon returning to the library screen.
-    {
+    if (eenk::isZStoryFilename(storyPath.c_str())) {
+      auto zplayer = std::make_unique<eenk_dsn::ZStoryPlayer>();
+      zplayer->run(dev, storyPath, settings, /*isResume=*/false);
+    } else {
       auto player = std::make_unique<eenk_dsn::StoryPlayer>();
       player->run(dev, storyPath, settings, /*isResume=*/false);
     }

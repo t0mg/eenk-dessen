@@ -232,8 +232,9 @@ inline void drawHalftoneBackdrop(int w, int h, int startY = 0) {
 struct ModalBounds {
   int minW = 0;
   int minH = 0;
-  int topBarH = 0;                  // Reserved crisp top status bar height
+  int topBarH = 0;                   // Reserved crisp top status bar height
   const char* topBarTitle = nullptr; // If non-null, draw black eenk status bar + battery at y=0
+  const char* topBarMeta = nullptr;  // Optional right-aligned metadata (e.g. Z-machine score/turns)
   bool halftoneDrawn = false;
 };
 
@@ -265,8 +266,24 @@ inline void ensureHalftoneBackdrop(ModalBounds& bounds, int w, int h) {
       // white-on-black battery widget on the right.
       dsn_fill(0, 0, w, topH, DSN_BLACK);
       const int battW = drawBatteryWidget(w - kGutter, 8, barH, /*inverted=*/true);
+      int rightEdge = w - kGutter - battW - (battW > 0 ? 14 : 0);
       const int titleX = kGutter + 32;
-      const int titleMaxW = std::max(40, (w - kGutter - battW - (battW > 0 ? 12 : 0)) - titleX);
+      if (bounds.topBarMeta != nullptr && bounds.topBarMeta[0]) {
+        const int mlen = std::min(199, static_cast<int>(std::strlen(bounds.topBarMeta)));
+        const int metaW = static_cast<int>(dsn_measure_text(bounds.topBarMeta, mlen,
+                                                            DSN_FONT_SMALL, DSN_TEXT_INVERTED) >>
+                                           16) +
+                          6;
+        const int clampedW = std::min(metaW, std::max(0, rightEdge - titleX - 48));
+        if (clampedW > 0) {
+          const int smallH = dsn_line_height(DSN_FONT_SMALL);
+          dsn_text_box(rightEdge - clampedW, 8 + (barH - smallH) / 2, clampedW, smallH,
+                       bounds.topBarMeta, mlen, DSN_FONT_SMALL, DSN_ALIGN_RIGHT, 1,
+                       DSN_TEXT_INVERTED);
+          rightEdge -= clampedW + 12;
+        }
+      }
+      const int titleMaxW = std::max(40, rightEdge - titleX);
       const int tlen = std::min(199, static_cast<int>(std::strlen(bounds.topBarTitle)));
       if (tlen > 0) {
         dsn_text_box(titleX, 8, titleMaxW, barH, bounds.topBarTitle, tlen,
@@ -352,6 +369,197 @@ inline ModalRect drawCenteredModalFrame(const dsn_device_info& dev, int baseW, i
   }
 
   return r;
+}
+
+// Draw the shared centered neubrutalist loading card used by both StoryPlayer
+// (Ink) and ZStoryPlayer (Z-machine): clears panel white, draws solid black
+// title header + status message below, and refreshes immediately.
+inline void drawLoadingCard(const dsn_device_info& dev, const std::string& title,
+                            const char* subtitle) {
+  const int w = dev.width;
+  const int h = dev.height;
+  const int bodyH = dsn_line_height(DSN_FONT_BODY);
+  const int smallH = dsn_line_height(DSN_FONT_SMALL);
+
+  dsn_set_clip(0, 0, -1, -1);
+  dsn_back_button(0, 0, 0, 0);
+  dsn_clear();
+
+  constexpr int kBorder = 4;
+  constexpr int kShadow = 8;
+  const int cardW = std::min(w - kGutter * 2 - kShadow, 380);
+  const int hdrH = bodyH + 24;
+  const int botH = smallH + 28;
+  const int cardH = hdrH + botH + kBorder;
+  const int cardX = (w - cardW - kShadow) / 2;
+  const int cardY = (h - cardH - kShadow) / 2;
+
+  drawBox(cardX, cardY, cardW, cardH, kBorder, kShadow);
+  dsn_fill(cardX, cardY, cardW, hdrH, DSN_BLACK);
+  const std::string upper = utf8Upper(title.c_str());
+  const int titleLen = std::min(199, static_cast<int>(upper.size()));
+  if (titleLen > 0) {
+    dsn_text_box(cardX + 16, cardY, cardW - 32, hdrH, upper.c_str(), titleLen,
+                 DSN_FONT_BODY, DSN_ALIGN_CENTER, 1, DSN_TEXT_BOLD | DSN_TEXT_INVERTED);
+  }
+  if (subtitle && subtitle[0]) {
+    const int subLen = std::min(199, static_cast<int>(std::strlen(subtitle)));
+    dsn_text_box(cardX + 16, cardY + hdrH, cardW - 32, botH, subtitle, subLen,
+                 DSN_FONT_SMALL, DSN_ALIGN_CENTER, 1, 0);
+  }
+  dsn_refresh();
+}
+
+// Shared centered neubrutalist confirmation modal used by both StoryPlayer and
+// ZStoryPlayer (two equal Cancel / Confirm buttons, safe default = Cancel).
+inline bool runConfirmDialog(const dsn_device_info& dev, const char* title,
+                             const std::string& message, const char* confirmLabel,
+                             ModalBounds& bounds) {
+  const int w = dev.width;
+  const int bodyH = dsn_line_height(DSN_FONT_BODY);
+  const int baseW = std::min(w - kGutter * 2 - kModalShadow, 400);
+  const int wrapW = std::max(baseW, bounds.minW) - kModalBorder * 2 - 32;
+  const int lineStep = bodyH + 4;
+
+  auto measureBodyW = [](const std::string& s) -> int {
+    if (s.empty()) return 0;
+    const int len = std::min(199, static_cast<int>(s.size()));
+    return static_cast<int>(dsn_measure_text(s.c_str(), len, DSN_FONT_BODY, 0) >> 16);
+  };
+
+  std::vector<std::string> msgLines;
+  size_t pos = 0;
+  while (pos <= message.size()) {
+    const size_t nl = message.find('\n', pos);
+    std::string para = (nl == std::string::npos) ? message.substr(pos)
+                                                 : message.substr(pos, nl - pos);
+    if (para.empty()) {
+      msgLines.emplace_back();
+    } else {
+      std::string cur;
+      size_t i = 0;
+      while (i < para.size()) {
+        while (i < para.size() && para[i] == ' ') ++i;
+        size_t j = i;
+        while (j < para.size() && para[j] != ' ') ++j;
+        if (j > i) {
+          std::string tok = para.substr(i, j - i);
+          std::string cand = cur.empty() ? tok : (cur + " " + tok);
+          if (!cur.empty() && measureBodyW(cand) > wrapW) {
+            msgLines.push_back(std::move(cur));
+            cur = std::move(tok);
+          } else {
+            cur = std::move(cand);
+          }
+        }
+        i = j;
+      }
+      if (!cur.empty()) msgLines.push_back(std::move(cur));
+    }
+    if (nl == std::string::npos) break;
+    pos = nl + 1;
+  }
+
+  int msgH = 0;
+  for (const auto& ml : msgLines) {
+    msgH += ml.empty() ? (bodyH / 2) : lineStep;
+  }
+  const int smallH = dsn_line_height(DSN_FONT_SMALL);
+  const int footH = std::max(58, bodyH + 26);
+  const int contentH = 20 + msgH + 20 + footH;
+
+  struct BtnRect {
+    int x = 0, y = 0, w = 0, h = 0;
+    bool contains(int px, int py) const {
+      return px >= x && px < x + w && py >= y && py < y + h;
+    }
+  };
+
+  const std::string cancelUpper = utf8Upper(i18n::tr(StrId::BTN_CANCEL));
+  const std::string confirmUpper =
+      utf8Upper(confirmLabel ? confirmLabel : i18n::tr(StrId::BTN_CONFIRM));
+
+  int sel = 0;  // Default to Cancel (safe)
+  ModalRect modal{};
+  BtnRect cancelRect{};
+  BtnRect confirmRect{};
+
+  auto drawDlg = [&]() {
+    modal = drawCenteredModalFrame(dev, baseW, contentH, bounds,
+                                   title ? title : i18n::tr(StrId::BTN_CONFIRM));
+    const int innerPadW = modal.innerW - 32;
+    const int footY = modal.y + modal.h - footH;
+    const int halfW = modal.w / 2;
+    cancelRect = {modal.x, footY, halfW, footH};
+    confirmRect = {modal.x + halfW, footY, modal.w - halfW, footH};
+
+    const int msgAreaH = std::max(0, (footY - 10) - (modal.innerY + 10));
+    int ty = modal.innerY + 10 + std::max(0, (msgAreaH - msgH) / 2);
+    for (const auto& ml : msgLines) {
+      if (ty + bodyH > footY - 8) break;
+      if (ml.empty()) {
+        ty += bodyH / 2;
+      } else {
+        const int len = std::min(199, static_cast<int>(ml.size()));
+        dsn_text_box(modal.innerX + 16, ty, innerPadW, bodyH, ml.c_str(), len,
+                     DSN_FONT_BODY, DSN_ALIGN_CENTER, 1, 0);
+        ty += lineStep;
+      }
+    }
+
+    // Native eenk black action footer bar attached to bottom of modal; focused choice
+    // wears the signature white rounded pill, unfocused choice is bold white on black.
+    dsn_fill(modal.x, footY, modal.w, footH, DSN_BLACK);
+    const int pillH = std::max(smallH + 10, std::min(footH - 20, 38));
+    const int pillR = pillH / 2;
+    const int pillY = footY + (footH - pillH) / 2;
+
+    auto drawAction = [&](const BtnRect& r, const std::string& label, bool isSel) {
+      const int len = std::min(199, static_cast<int>(label.size()));
+      if (isSel) {
+        const int pillW = std::max(pillH + 16, r.w - 24);
+        const int px = r.x + (r.w - pillW) / 2;
+        dsn_fill_round(px, pillY, pillW, pillH, DSN_WHITE, pillR, DSN_CORNERS_ALL);
+        if (len > 0) {
+          const int padX = std::max(8, pillR / 2);
+          dsn_text_box(px + padX, pillY, std::max(1, pillW - padX * 2), pillH,
+                       label.c_str(), len, DSN_FONT_SMALL, DSN_ALIGN_CENTER, 1, DSN_TEXT_BOLD);
+        }
+      } else if (len > 0) {
+        dsn_text_box(r.x + 8, r.y, r.w - 16, r.h, label.c_str(), len, DSN_FONT_SMALL,
+                     DSN_ALIGN_CENTER, 1, DSN_TEXT_BOLD | DSN_TEXT_INVERTED);
+      }
+    };
+
+    drawAction(cancelRect, cancelUpper, sel == 0);
+    drawAction(confirmRect, confirmUpper, sel == 1);
+
+    const char* hints = i18n::tr(StrId::HINT_CONFIRM);
+    dsn_button_hints(hints, static_cast<int>(std::strlen(hints)));
+    dsn_refresh();
+  };
+
+  drawDlg();
+  for (;;) {
+    const unsigned ev = dsn_wait_event();
+    const unsigned type = DSN_EV_TYPE(ev);
+    if (type == DSN_EV_BACK) return false;
+    if (type == DSN_EV_PREV && sel != 0) {
+      sel = 0;
+      drawDlg();
+    } else if (type == DSN_EV_NEXT && sel != 1) {
+      sel = 1;
+      drawDlg();
+    } else if (type == DSN_EV_CONFIRM) {
+      return sel == 1;
+    } else if (type == DSN_EV_TAP) {
+      const int tx = static_cast<int>(DSN_EV_X(ev));
+      const int ty = static_cast<int>(DSN_EV_Y(ev));
+      if (!modal.contains(tx, ty)) return false;
+      if (cancelRect.contains(tx, ty)) return false;
+      if (confirmRect.contains(tx, ty)) return true;
+    }
+  }
 }
 
 }  // namespace neu

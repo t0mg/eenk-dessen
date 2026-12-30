@@ -7,6 +7,8 @@
 #include "StoryCatalog.h"
 #include "i18n/I18n.h"
 
+#include <eenk/EenkZBlorb.h>
+
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -22,10 +24,18 @@ namespace {
 
 constexpr int kCardGap = 14;
 constexpr int kShadowOff = 6;
+constexpr const char* kBlorbThumbCacheName = "zimg";
+constexpr int kBlorbThumbCacheSlots = 16;
+constexpr int kBlorbThumbConvertHeight = 152;
+constexpr size_t kMaxBlorbCoverBytes = 512u * 1024;
 
 uint32_t readU32LE(const uint8_t* p) {
   return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
          (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+int32_t readI32LE(const uint8_t* p) {
+  return static_cast<int32_t>(readU32LE(p));
 }
 
 bool hasBinExt(const std::string& name) {
@@ -231,6 +241,157 @@ bool probeStoryEntry(const std::string& binPath, StoryEntry& out) {
   return true;
 }
 
+void drawCachedBmpThumbnail(const std::string& bmpPath, int boxX, int boxY, int boxW, int boxH) {
+  if (bmpPath.empty() || boxW <= 0 || boxH <= 0) return;
+  uint8_t hdr[26];
+  const int got = dsn_fs_read_at(bmpPath.c_str(), static_cast<int>(bmpPath.size()),
+                                 0, hdr, static_cast<int>(sizeof(hdr)));
+  PerfLog::counters().fsReadCalls++;
+  if (got > 0) PerfLog::counters().fsReadBytes += static_cast<uint32_t>(got);
+  if (got < 26 || hdr[0] != 'B' || hdr[1] != 'M') return;
+
+  const int bmpW = readI32LE(hdr + 18);
+  const int rawH = readI32LE(hdr + 22);
+  const int bmpH = rawH < 0 ? -rawH : rawH;
+  if (bmpW <= 0 || bmpH <= 0) return;
+
+  const int drawX = boxX - (bmpW - boxW) / 2;
+  const int drawY = boxY - (bmpH - boxH) / 2;
+  dsn_set_clip(boxX, boxY, boxW, boxH);
+  dsn_image_draw(bmpPath.c_str(), drawX, drawY);
+  dsn_set_clip(0, 0, -1, -1);
+}
+
+void extractBlorbCoverThumb(const std::string& zPath, const eenk::ZStoryProbe& probe,
+                            StoryEntry& out) {
+  if (probe.coverSize == 0 || probe.coverSize > kMaxBlorbCoverBytes) return;
+
+  char keyBuf[320];
+  std::snprintf(keyBuf, sizeof(keyBuf), "%s#%u:%u", zPath.c_str(),
+                static_cast<unsigned>(probe.coverOffset),
+                static_cast<unsigned>(probe.coverSize));
+
+  char bmpPath[256];
+  const int cachedLen = dsn_cache_get(kBlorbThumbCacheName, kBlorbThumbCacheSlots,
+                                      keyBuf, bmpPath, static_cast<int>(sizeof(bmpPath)));
+  if (cachedLen > 0) {
+    out.cachedThumbBmpPath.assign(bmpPath, static_cast<size_t>(cachedLen));
+    return;
+  }
+
+  // Only attempt on-the-fly extraction when sufficient heap headroom exists
+  // (e.g. 4 MiB PSRAM on device; skip gracefully on 1 MiB desktop runner if cover is huge).
+  const uint32_t heapCap = eenk_heap_capacity();
+  const uint32_t heapUsed = eenk_heap_used();
+  if (heapCap <= heapUsed || (heapCap - heapUsed) < probe.coverSize + 65536u) {
+    return;
+  }
+
+  std::vector<uint8_t> coverBytes(probe.coverSize);
+  const int plen = static_cast<int>(zPath.size());
+  size_t off = 0;
+  while (off < probe.coverSize) {
+    const size_t want = std::min<size_t>(32768u, probe.coverSize - off);
+    const int got = dsn_fs_read_at(zPath.c_str(), plen,
+                                   static_cast<unsigned>(probe.coverOffset + off),
+                                   coverBytes.data() + off, static_cast<int>(want));
+    PerfLog::counters().fsReadCalls++;
+    if (got > 0) PerfLog::counters().fsReadBytes += static_cast<uint32_t>(got);
+    if (got <= 0) return;
+    off += static_cast<size_t>(got);
+  }
+
+  const std::string tmpPath = appDir() + (probe.coverIsPng ? "/z_cov.png" : "/z_cov.jpg");
+  dsn_fs_delete(tmpPath.c_str(), static_cast<int>(tmpPath.size()));
+  const int wrc = dsn_fs_write(tmpPath.c_str(), static_cast<int>(tmpPath.size()),
+                               coverBytes.data(), static_cast<int>(coverBytes.size()));
+  std::vector<uint8_t>().swap(coverBytes);  // Free cover RAM before host image decode
+  if (wrc < 0) {
+    dsn_fs_delete(tmpPath.c_str(), static_cast<int>(tmpPath.size()));
+    return;
+  }
+
+  const int putLen = dsn_cache_put(kBlorbThumbCacheName, kBlorbThumbCacheSlots,
+                                   keyBuf, bmpPath, static_cast<int>(sizeof(bmpPath)));
+  if (putLen <= 0) {
+    dsn_fs_delete(tmpPath.c_str(), static_cast<int>(tmpPath.size()));
+    return;
+  }
+
+  const int crc = dsn_image_convert(tmpPath.c_str(), static_cast<int>(tmpPath.size()),
+                                    bmpPath, putLen, kBlorbThumbConvertHeight);
+  dsn_fs_delete(tmpPath.c_str(), static_cast<int>(tmpPath.size()));
+  if (crc < 0) {
+    char rmBuf[256];
+    dsn_cache_remove(kBlorbThumbCacheName, kBlorbThumbCacheSlots,
+                     keyBuf, rmBuf, static_cast<int>(sizeof(rmBuf)));
+    return;
+  }
+
+  out.cachedThumbBmpPath.assign(bmpPath, static_cast<size_t>(putLen));
+}
+
+bool probeZStoryEntry(const std::string& zPath, StoryEntry& out) {
+  struct DsnZReaderCtx {
+    const char* path;
+    int plen;
+  } ctx{zPath.c_str(), static_cast<int>(zPath.size())};
+
+  auto readAt = +[](void* user, size_t offset, uint8_t* dst, size_t len) -> size_t {
+    auto* c = static_cast<DsnZReaderCtx*>(user);
+    const int got = dsn_fs_read_at(c->path, c->plen, static_cast<unsigned>(offset),
+                                   dst, static_cast<int>(len));
+    PerfLog::counters().fsReadCalls++;
+    if (got > 0) PerfLog::counters().fsReadBytes += static_cast<uint32_t>(got);
+    return got > 0 ? static_cast<size_t>(got) : 0;
+  };
+
+  eenk::ZStoryProbe probe{};
+  if (!eenk::probeZStoryMetadata(readAt, &ctx, 0, probe)) {
+    return false;
+  }
+
+  out = StoryEntry{};
+  out.binPath = zPath;
+  out.isZCode = true;
+
+  if (!probe.title.empty()) {
+    out.title = probe.title;
+  } else {
+    out.title = stemFromPath(zPath);
+    if (!out.title.empty()) {
+      for (char& c : out.title) {
+        if (c == '_' || c == '-') c = ' ';
+      }
+      if (out.title[0] >= 'a' && out.title[0] <= 'z') {
+        out.title[0] = static_cast<char>(out.title[0] - 'a' + 'A');
+      }
+    }
+  }
+
+  if (!probe.author.empty()) {
+    out.author = probe.author;
+  } else {
+    char tag[24];
+    if (probe.isBlorb && probe.zVersion > 0) {
+      std::snprintf(tag, sizeof(tag), "Z-Blorb (v%u)", static_cast<unsigned>(probe.zVersion));
+    } else if (probe.isBlorb) {
+      std::snprintf(tag, sizeof(tag), "Z-Blorb");
+    } else {
+      std::snprintf(tag, sizeof(tag), "Z-Machine v%u", static_cast<unsigned>(probe.zVersion));
+    }
+    out.author = tag;
+  }
+
+  if (probe.coverSize > 0) {
+    extractBlorbCoverThumb(zPath, probe, out);
+  }
+
+  std::string savePath = makeAppSavePath(zPath.c_str());
+  out.hasSave = fileExists(savePath.c_str());
+  return true;
+}
+
 void scanRoot(const char* root, std::vector<StoryEntry>& out) {
   std::vector<std::string> entries;
   if (!listDir(root, entries)) return;
@@ -243,15 +404,26 @@ void scanRoot(const char* root, std::vector<StoryEntry>& out) {
       if (!listDir(subDir.c_str(), subEntries)) continue;
       for (const auto& sub : subEntries) {
         if (sub.empty() || sub[0] == '.' || sub.back() == '/') continue;
-        if (!hasBinExt(sub)) continue;
-        StoryEntry entry;
-        if (probeStoryEntry(subDir + "/" + sub, entry)) {
-          out.push_back(std::move(entry));
+        if (hasBinExt(sub)) {
+          StoryEntry entry;
+          if (probeStoryEntry(subDir + "/" + sub, entry)) {
+            out.push_back(std::move(entry));
+          }
+        } else if (eenk::isZStoryFilename(sub.c_str())) {
+          StoryEntry entry;
+          if (probeZStoryEntry(subDir + "/" + sub, entry)) {
+            out.push_back(std::move(entry));
+          }
         }
       }
     } else if (hasBinExt(name)) {
       StoryEntry entry;
       if (probeStoryEntry(std::string(root) + "/" + name, entry)) {
+        out.push_back(std::move(entry));
+      }
+    } else if (eenk::isZStoryFilename(name.c_str())) {
+      StoryEntry entry;
+      if (probeZStoryEntry(std::string(root) + "/" + name, entry)) {
         out.push_back(std::move(entry));
       }
     }
@@ -266,18 +438,26 @@ void scanAppDirStories(std::vector<StoryEntry>& out) {
 
   for (const auto& name : entries) {
     if (name.empty() || name[0] == '.' || name.back() == '/') continue;
-    if (!hasBinExt(name)) continue;
+    const bool isBin = hasBinExt(name);
+    const bool isZ = !isBin && eenk::isZStoryFilename(name.c_str());
+    if (!isBin && !isZ) continue;
     if (name == "app.bin" || name == "eenk_dl_tmp.bin") continue;
     const std::string fullPath = dir + "/" + name;
 
-    // Require a valid "eenk" StoryMetadata header so host/plugin binaries are never listed.
-    uint8_t hdr[16];
-    const int got = dsn_fs_read_at(fullPath.c_str(), static_cast<int>(fullPath.size()),
-                                   0, hdr, static_cast<int>(sizeof(hdr)));
-    if (got < 8 || !eenk::StoryMetadata::hasHeader(hdr, static_cast<size_t>(got))) continue;
-
     StoryEntry entry;
-    if (probeStoryEntry(fullPath, entry)) {
+    bool ok = false;
+    if (isBin) {
+      // Require a valid "eenk" StoryMetadata header so host/plugin binaries are never listed.
+      uint8_t hdr[16];
+      const int got = dsn_fs_read_at(fullPath.c_str(), static_cast<int>(fullPath.size()),
+                                     0, hdr, static_cast<int>(sizeof(hdr)));
+      if (got >= 8 && eenk::StoryMetadata::hasHeader(hdr, static_cast<size_t>(got))) {
+        ok = probeStoryEntry(fullPath, entry);
+      }
+    } else {
+      ok = probeZStoryEntry(fullPath, entry);
+    }
+    if (ok) {
       bool dup = false;
       for (const auto& existing : out) {
         if (existing.title == entry.title && existing.author == entry.author) {
@@ -329,7 +509,7 @@ void StoryLibrary::scan() {
 
   size_t thumbs = 0;
   for (const auto& e : _entries) {
-    if (e.thumbSize > 0) ++thumbs;
+    if (e.thumbSize > 0 || !e.cachedThumbBmpPath.empty()) ++thumbs;
   }
 
   const uint32_t dt = PerfLog::nowSec() - t0;
@@ -383,10 +563,10 @@ void StoryLibrary::draw(const dsn_device_info& dev, int selected, int pageOffset
   dsn_set_clip(0, 0, -1, -1);
   dsn_clear();
 
-  // Top bar (dessen screen standard): back arrow (exit to launcher on touch),
-  // bold title, story/page counter, menu icon (≡), solid black rule.
-  // Battery widget is shown only when the menu modal is open.
-  neu::drawBackArrow(neu::kGutter, 8, barH);
+  // Always-black eenk top bar (dessen screen standard): white back arrow, bold white
+  // wordmark, story/page counter, white menu icon (≡). Battery shows in the menu modal.
+  dsn_fill(0, 0, w, 8 + barH + 1, DSN_BLACK);
+  neu::drawBackArrow(neu::kGutter, 8, barH, DSN_WHITE);
 
   const int perPage = rowsPerPage(dev);
   const int totalPages = _entries.empty()
@@ -403,15 +583,14 @@ void StoryLibrary::draw(const dsn_device_info& dev, int selected, int pageOffset
         static_cast<unsigned>(_entries.size()));
   }
   const int menuIconX = w - neu::kGutter - 22;
-  neu::drawMenuIcon(menuIconX, 8, barH);
+  neu::drawMenuIcon(menuIconX, 8, barH, DSN_WHITE);
   const int countRightX = menuIconX - 14;
   const int countW = 104;
   drawTextClamped(countRightX - countW, 8, countW, barH, rightText,
-                  DSN_FONT_SMALL, DSN_ALIGN_RIGHT, 0);
+                  DSN_FONT_SMALL, DSN_ALIGN_RIGHT, DSN_TEXT_INVERTED);
   const int titleMaxW = std::max(60, (countRightX - countW - 8) - (neu::kGutter + 32));
   drawTextClamped(neu::kGutter + 32, 8, titleMaxW, barH, "eenk",
-                  DSN_FONT_BODY, DSN_ALIGN_LEFT, DSN_TEXT_BOLD);
-  dsn_line(neu::kGutter, 8 + barH, w - neu::kGutter, 8 + barH, 1, DSN_BLACK);
+                  DSN_FONT_BODY, DSN_ALIGN_LEFT, DSN_TEXT_BOLD | DSN_TEXT_INVERTED);
 
   const int contentTop = 8 + barH + 16;
   const int bottomLimit = h - static_cast<int>(dev.hint_height) - 24;
@@ -476,6 +655,12 @@ void StoryLibrary::draw(const dsn_device_info& dev, int selected, int pageOffset
         // Crisp 2px vertical separator between thumbnail and card copy
         dsn_fill(tx + drawW, inY, 2, inH, DSN_BLACK);
         textX = tx + drawW + 14;
+      } else if (!e.cachedThumbBmpPath.empty()) {
+        const int thumbW = std::min(inH, inW / 2);
+        const int thumbH = inH;
+        drawCachedBmpThumbnail(e.cachedThumbBmpPath, inX, inY, thumbW, thumbH);
+        dsn_fill(inX + thumbW, inY, 2, inH, DSN_BLACK);
+        textX = inX + thumbW + 14;
       }
 
       const int textW = (inX + inW - 12) - textX;

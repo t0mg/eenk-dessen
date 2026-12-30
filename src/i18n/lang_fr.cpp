@@ -152,6 +152,24 @@ constexpr Entry kEntries[] = {
     {StrId::CAT_ERR_UNPACK_FAILED, "Échec de l'extraction de l'archive .eenk."},
     {StrId::CAT_ERR_WRITE_FILE_FMT, "Impossible d'écrire %s sur la carte SD."},
     {StrId::UNTITLED_STORY, "Histoire sans titre"},
+
+    // ── Z-machine parser player ───────────────────────────────────────────────
+    {StrId::Z_TAB_MOVE, "ALLER"},
+    {StrId::Z_TAB_ACTIONS, "ACT"},
+    {StrId::Z_TAB_WORDS, "MOTS"},
+    {StrId::Z_TAB_HISTORY, "HIST"},
+    {StrId::Z_BTN_CONTINUE, "CONTINUER"},
+    {StrId::Z_CHAR_PROMPT, "APPUYEZ POUR CONTINUER"},
+    {StrId::Z_PROMPT_PLACEHOLDER, "Toucher ou écrire..."},
+    {StrId::Z_KB_PROMPT, "Entrer une commande"},
+    {StrId::Z_MENU_UNDO, "Annuler le tour"},
+    {StrId::Z_MENU_SCORE_TURNS_FMT, "Score %d · %d tours"},
+    {StrId::Z_NOTE_UNDID, "[Tour précédent annulé]"},
+    {StrId::Z_NOTE_RESUMED, "[Partie reprise]"},
+    {StrId::Z_TOUCH_REQUIRED_TITLE, "Écran tactile requis"},
+    {StrId::Z_TOUCH_REQUIRED_MSG, "Les histoires Z-machine nécessitent un appareil tactile."},
+    {StrId::CAT_STATUS_FREE_ZCODE, "Gratuit (Z-Machine)"},
+    {StrId::CAT_CARD_INSTALL_ZCODE, "Installer (Z-Code)"},
 };
 // clang-format on
 

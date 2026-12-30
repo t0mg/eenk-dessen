@@ -147,6 +147,24 @@ constexpr Entry kEntries[] = {
     {StrId::CAT_ERR_UNPACK_FAILED, "Failed to unpack .eenk archive."},
     {StrId::CAT_ERR_WRITE_FILE_FMT, "Could not write %s to SD card."},
     {StrId::UNTITLED_STORY, "Untitled Story"},
+
+    // ── Z-machine parser player ───────────────────────────────────────────────
+    {StrId::Z_TAB_MOVE, "MOVE"},
+    {StrId::Z_TAB_ACTIONS, "ACT"},
+    {StrId::Z_TAB_WORDS, "WORDS"},
+    {StrId::Z_TAB_HISTORY, "HIST"},
+    {StrId::Z_BTN_CONTINUE, "CONTINUE"},
+    {StrId::Z_CHAR_PROMPT, "PRESS A KEY TO CONTINUE"},
+    {StrId::Z_PROMPT_PLACEHOLDER, "Tap or type..."},
+    {StrId::Z_KB_PROMPT, "Enter command"},
+    {StrId::Z_MENU_UNDO, "Undo Last Turn"},
+    {StrId::Z_MENU_SCORE_TURNS_FMT, "Score %d · %d turns"},
+    {StrId::Z_NOTE_UNDID, "[Undid previous turn]"},
+    {StrId::Z_NOTE_RESUMED, "[Resumed saved game]"},
+    {StrId::Z_TOUCH_REQUIRED_TITLE, "Touch Required"},
+    {StrId::Z_TOUCH_REQUIRED_MSG, "Z-machine parser stories require a touchscreen device."},
+    {StrId::CAT_STATUS_FREE_ZCODE, "Free download (Z-Machine)"},
+    {StrId::CAT_CARD_INSTALL_ZCODE, "Install (Z-Code)"},
 };
 // clang-format on
 

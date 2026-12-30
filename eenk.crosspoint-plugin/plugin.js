@@ -46,11 +46,25 @@
       .slice(0, 32);
   }
 
+  const Z_STORY_EXT_RE = /\.(z[1-578]|zblorb|zlb)$/i;
+  const ANY_STORY_EXT_RE = /\.(bin|z[1-578]|zblorb|zlb)$/i;
+
+  function isZStoryFilename(name) {
+    return typeof name === 'string' && Z_STORY_EXT_RE.test(name);
+  }
+
+  function humanizeStoryStem(name) {
+    const base = String(name || '').replace(/^.*[\\/]/, '').replace(ANY_STORY_EXT_RE, '');
+    const spaced = base.replace(/[_-]+/g, ' ').trim();
+    if (!spaced) return 'Untitled Story';
+    return spaced.charAt(0).toUpperCase() + spaced.slice(1);
+  }
+
   function folderNameFromTitle(title, fallbackStem) {
     const slug = sanitizeSlug(title);
     if (slug) return slug;
     if (fallbackStem) {
-      const stem = String(fallbackStem).replace(/\.(eenk|zip|bin)$/i, '');
+      const stem = String(fallbackStem).replace(/\.(eenk|zip|bin|z[1-578]|zblorb|zlb)$/i, '');
       const fallback = sanitizeSlug(stem);
       if (fallback) return fallback;
     }
@@ -61,7 +75,7 @@
    * Derive the save filename used by eenk-dessen (DessenFs.cpp::makeAppSavePath).
    */
   function saveFileNameForStem(folderOrBinName) {
-    const stem = String(folderOrBinName || '').replace(/\.bin$/i, '');
+    const stem = String(folderOrBinName || '').replace(ANY_STORY_EXT_RE, '');
     const clean = stem.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'story';
     return 'save-' + clean + '.sav';
   }
@@ -150,6 +164,198 @@
       fontName,
       hasMedia: (flags & 1) !== 0,
     };
+  }
+
+  /**
+   * Compute Treaty of Babel Z-code IFID from a 64-byte Z-machine header.
+   */
+  function computeZCodeIfid(zHdr) {
+    if (!zHdr || zHdr.length < 64) return '';
+    const view = new DataView(zHdr.buffer, zHdr.byteOffset, zHdr.byteLength);
+    const rel = view.getUint16(0x02, false);
+    const chk = view.getUint16(0x1c, false);
+    let serial = '';
+    for (let i = 0; i < 6; i++) {
+      const ch = zHdr[0x12 + i];
+      serial += ch >= 0x20 && ch < 0x7f ? String.fromCharCode(ch) : '-';
+    }
+    if (chk !== 0) {
+      return 'ZCODE-' + rel + '-' + serial + '-' + chk.toString(16).toUpperCase().padStart(4, '0');
+    }
+    return 'ZCODE-' + rel + '-' + serial;
+  }
+
+  function decodeXmlTagText(xml, tagName) {
+    const re = new RegExp('<' + tagName + '(?:\\s[^>]*)?>([\\s\\S]*?)<\\/' + tagName + '>', 'i');
+    const m = xml.match(re);
+    if (!m) return '';
+    return decodeEntities(
+      m[1]
+        .replace(/<br\s*\/?>/gi, '\n')
+        .replace(/<[^>]*>/g, '')
+    )
+      .replace(/\r/g, '')
+      .trim();
+  }
+
+  function readFourCC(bytes, offset) {
+    return String.fromCharCode(
+      bytes[offset],
+      bytes[offset + 1],
+      bytes[offset + 2],
+      bytes[offset + 3]
+    );
+  }
+
+  function validRawZHeader(bytes, offset, availLen) {
+    if (availLen < 64 || offset + 64 > bytes.length) return false;
+    const ver = bytes[offset];
+    if (ver < 1 || ver > 8 || ver === 6) return false;
+    const view = new DataView(bytes.buffer, bytes.byteOffset + offset, 64);
+    const highMem = view.getUint16(0x04, false);
+    const staticMem = view.getUint16(0x0e, false);
+    if (staticMem < 64) return false;
+    if (availLen > 64 && staticMem > availLen) return false;
+    if (highMem > 0 && highMem < staticMem) return false;
+    return true;
+  }
+
+  function bytesToBase64DataUrl(mime, bytes) {
+    if (!mime || !bytes || bytes.length === 0) return '';
+    if (typeof Buffer !== 'undefined' && typeof Buffer.from === 'function') {
+      return 'data:' + mime + ';base64,' + Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
+    }
+    if (typeof btoa === 'function') {
+      let bin = '';
+      const chunk = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunk) {
+        bin += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(bytes.length, i + chunk)));
+      }
+      return 'data:' + mime + ';base64,' + btoa(bin);
+    }
+    return '';
+  }
+
+  /**
+   * Parse metadata (title, author, headline, description, IFID, Z-machine version)
+   * and optional frontispiece cover art (PNG/JPEG) from a raw Z-code (.z1-.z5, .z7, .z8)
+   * or Z-Blorb (.zblorb/.zlb) file. Matches lib/EenkZCore/src/eenk/EenkZBlorb.cpp.
+   */
+  function parseZStoryMetadata(input, fallbackName) {
+    if (!input) return null;
+    const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+    if (bytes.length < 64) return null;
+
+    const out = {
+      isZCode: true,
+      isBlorb: false,
+      zVersion: 0,
+      release: 0,
+      ifid: '',
+      title: '',
+      author: '',
+      headline: '',
+      paragraphs: [],
+      coverImage: null,
+    };
+
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+    if (bytes.length >= 12 && readFourCC(bytes, 0) === 'FORM' && readFourCC(bytes, 8) === 'IFRS') {
+      out.isBlorb = true;
+      const formSize = view.getUint32(4, false);
+      const formEnd = Math.min(bytes.length, 8 + formSize);
+      const pictMap = new Map();
+      let foundZcod = false;
+      let fspcNum = null;
+
+      let pos = 12;
+      let guard = 0;
+      while (pos + 8 <= formEnd && guard++ < 256) {
+        const id = readFourCC(bytes, pos);
+        const chunkLen = view.getUint32(pos + 4, false);
+        const payload = pos + 8;
+        if (payload + chunkLen > formEnd) break;
+
+        if (id === 'ZCOD') {
+          if (validRawZHeader(bytes, payload, chunkLen)) {
+            foundZcod = true;
+            out.zVersion = bytes[payload];
+            out.release = view.getUint16(payload + 0x02, false);
+            if (!out.ifid) {
+              out.ifid = computeZCodeIfid(bytes.subarray(payload, payload + 64));
+            }
+          }
+        } else if (id === 'RIdx' && chunkLen >= 4) {
+          const count = Math.min(128, view.getUint32(payload, false));
+          for (let i = 0; i < count && 4 + (i + 1) * 12 <= chunkLen; i++) {
+            const off = payload + 4 + i * 12;
+            if (readFourCC(bytes, off) === 'Pict') {
+              const num = view.getUint32(off + 4, false);
+              const start = view.getUint32(off + 8, false);
+              pictMap.set(num, start);
+            }
+          }
+        } else if ((id === 'Fspc' || id === 'FSPC') && chunkLen >= 4) {
+          fspcNum = view.getUint32(payload, false);
+        } else if (id === 'IFmd') {
+          const xmlLen = Math.min(chunkLen, 65536);
+          const xml = new TextDecoder('utf-8').decode(bytes.subarray(payload, payload + xmlLen));
+          const title = decodeXmlTagText(xml, 'title');
+          const author = decodeXmlTagText(xml, 'author');
+          const headline = decodeXmlTagText(xml, 'headline');
+          const desc = decodeXmlTagText(xml, 'description');
+          const ifid = decodeXmlTagText(xml, 'ifid');
+          if (title) out.title = title;
+          if (author) out.author = author;
+          if (headline) out.headline = headline;
+          if (desc) {
+            out.paragraphs = desc
+              .split(/\n+/)
+              .map((s) => s.replace(/\s+/g, ' ').trim())
+              .filter(Boolean);
+          }
+          if (ifid) out.ifid = ifid;
+        }
+
+        pos = payload + chunkLen + (chunkLen & 1);
+      }
+
+      if (!foundZcod) return null;
+
+      if (fspcNum !== null && pictMap.has(fspcNum)) {
+        const pStart = pictMap.get(fspcNum);
+        if (pStart + 8 <= formEnd) {
+          const pId = readFourCC(bytes, pStart);
+          const pLen = view.getUint32(pStart + 4, false);
+          if ((pId === 'PNG ' || pId === 'JPEG') && pStart + 8 + pLen <= formEnd) {
+            out.coverImage = {
+              mime: pId === 'PNG ' ? 'image/png' : 'image/jpeg',
+              bytes: bytes.slice(pStart + 8, pStart + 8 + pLen),
+            };
+          }
+        }
+      }
+    } else if (validRawZHeader(bytes, 0, bytes.length)) {
+      out.isBlorb = false;
+      out.zVersion = bytes[0];
+      out.release = view.getUint16(0x02, false);
+      out.ifid = computeZCodeIfid(bytes.subarray(0, 64));
+    } else {
+      return null;
+    }
+
+    if (!out.title) {
+      out.title = humanizeStoryStem(fallbackName);
+    }
+    if (!out.author) {
+      out.author = out.isBlorb
+        ? out.zVersion
+          ? 'Z-Blorb (v' + out.zVersion + ')'
+          : 'Z-Blorb'
+        : 'Z-Machine v' + out.zVersion;
+    }
+    return out;
   }
 
   /**
@@ -411,9 +617,88 @@
     return files;
   }
 
+  function prepareZCodeFiles(entries, fallbackStem) {
+    if (!Array.isArray(entries) || entries.length === 0) {
+      throw new Error('No story files provided.');
+    }
+
+    const planned = [];
+    const seenDest = new Set();
+    let storyFile = null;
+
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      const rawPath = entry.fullName || entry.name || '';
+      if (hasUnsafeComponent(rawPath) || rawPath.endsWith('/') || rawPath.endsWith('\\')) continue;
+      if (/^__MACOSX[\\/]/i.test(rawPath)) continue;
+      const base = rawPath.replace(/^.*[\\/]/, '');
+      if (!base || base.startsWith('.')) continue;
+
+      const data = entry.data instanceof Uint8Array ? entry.data : new Uint8Array(entry.data);
+      if (isZStoryFilename(base) && !storyFile) {
+        const destKey = base.toLowerCase();
+        if (!seenDest.has(destKey)) {
+          seenDest.add(destKey);
+          storyFile = { kind: 'zcode', sourceName: base, destFileName: base, data };
+          planned.push(storyFile);
+        }
+      } else if (/\.epdfont$/i.test(base)) {
+        const destKey = base.toLowerCase();
+        if (!seenDest.has(destKey)) {
+          seenDest.add(destKey);
+          planned.push({ kind: 'epdfont', sourceName: base, destFileName: base, data });
+        }
+      }
+    }
+
+    if (!storyFile) {
+      throw new Error('No supported Z-code (.z1-.z5, .z7, .z8, .zblorb) file found.');
+    }
+
+    const meta = parseZStoryMetadata(storyFile.data, storyFile.sourceName);
+    if (!meta) {
+      throw new Error('Invalid Z-code or Z-Blorb story file (note: v6 graphics games are unsupported).');
+    }
+
+    planned.sort((a, b) => (a.kind === 'zcode' ? 0 : 1) - (b.kind === 'zcode' ? 0 : 1));
+    const folderName = folderNameFromTitle(meta.title, fallbackStem || storyFile.sourceName);
+    const totalBytes = planned.reduce((sum, f) => sum + f.data.length, 0);
+    const thumbDataUrl = meta.coverImage
+      ? bytesToBase64DataUrl(meta.coverImage.mime, meta.coverImage.bytes)
+      : '';
+
+    return {
+      isZCode: true,
+      title: meta.title,
+      author: meta.author,
+      paragraphs: meta.paragraphs || [],
+      ifid: meta.ifid || '',
+      compileTime: 0,
+      fontName: '',
+      hasMedia: false,
+      folderName,
+      files: planned,
+      totalBytes,
+      coverBitmap: null,
+      thumbDataUrl,
+    };
+  }
+
   function prepareLooseFiles(entries, fallbackStem) {
     if (!Array.isArray(entries) || entries.length === 0) {
       throw new Error('No story files provided.');
+    }
+
+    // Check if selection is a Z-code story (no .bin present)
+    let hasBin = false;
+    let hasZ = false;
+    for (let i = 0; i < entries.length; i++) {
+      const base = (entries[i].fullName || entries[i].name || '').replace(/^.*[\\/]/, '');
+      if (/\.bin$/i.test(base)) hasBin = true;
+      else if (isZStoryFilename(base)) hasZ = true;
+    }
+    if (!hasBin && hasZ) {
+      return prepareZCodeFiles(entries, fallbackStem);
     }
 
     const planned = [];
@@ -444,7 +729,7 @@
     }
 
     if (!binFile) {
-      throw new Error('No .bin story file found in selection.');
+      throw new Error('No .bin or Z-code story file found in selection.');
     }
 
     const meta = parseStoryMetadata(binFile.data);
@@ -460,8 +745,10 @@
     const coverBitmap = mediaFile ? extractMediaCover(mediaFile.data) : null;
 
     return {
+      isZCode: false,
       title: meta.title,
       author: meta.author,
+      paragraphs: [],
       compileTime: meta.compileTime,
       fontName: meta.fontName,
       hasMedia: meta.hasMedia,
@@ -469,6 +756,7 @@
       files: planned,
       totalBytes,
       coverBitmap,
+      thumbDataUrl: '',
     };
   }
 
@@ -523,9 +811,17 @@
     const website = entry.website || '';
     const thumbnailUrl = entry.thumbnail ? new URL(entry.thumbnail, base).href : '';
 
-    const rawFiles = Array.isArray(entry.files)
-      ? entry.files
-      : [entry.bin, entry.media, entry.font].filter(Boolean);
+    const rawZCodeFiles = Array.isArray(entry.zcode_files) ? entry.zcode_files.filter(Boolean) : [];
+    const rawFiles =
+      rawZCodeFiles.length > 0
+        ? rawZCodeFiles
+        : Array.isArray(entry.files)
+        ? entry.files
+        : [entry.bin, entry.media, entry.font].filter(Boolean);
+
+    const fmt = String(entry.format || '').trim().toLowerCase();
+    let isZCode =
+      rawZCodeFiles.length > 0 || fmt === 'zcode' || fmt === 'z-code' || fmt === 'zblorb';
 
     const expectedFolderName = folderNameFromTitle(title, slug);
     const aliasFolders = new Set([expectedFolderName]);
@@ -534,6 +830,15 @@
 
     if (rawFiles.length > 0) {
       const fileUrls = rawFiles.map((f) => new URL(f, base).href);
+      for (let i = 0; i < fileUrls.length; i++) {
+        const cleanUrl = fileUrls[i].split('?')[0];
+        const baseName = decodeURIComponent(cleanUrl.split('/').pop() || '');
+        if (isZStoryFilename(baseName)) {
+          isZCode = true;
+          const stemSlug = sanitizeSlug(baseName.replace(Z_STORY_EXT_RE, ''));
+          if (stemSlug) aliasFolders.add(stemSlug);
+        }
+      }
       const m = rawFiles[0].match(/([^/]+)\/[^/]+$/);
       if (m && m[1]) aliasFolders.add(sanitizeSlug(m[1]));
 
@@ -545,6 +850,7 @@
         paragraphs,
         website,
         thumbnailUrl,
+        isZCode,
         installType: 'files',
         fileUrls,
         packageUrl: null,
@@ -565,6 +871,7 @@
         paragraphs,
         website,
         thumbnailUrl,
+        isZCode,
         installType: 'eenk',
         fileUrls: [],
         packageUrl,
@@ -583,6 +890,7 @@
       paragraphs,
       website,
       thumbnailUrl,
+      isZCode,
       installType: 'external',
       fileUrls: [],
       packageUrl: null,
@@ -625,7 +933,7 @@
     const instBySlug = new Map();
     for (let i = 0; i < instList.length; i++) {
       const item = instList[i];
-      const slug = sanitizeSlug(item.name.replace(/\.bin$/i, ''));
+      const slug = sanitizeSlug(item.name.replace(ANY_STORY_EXT_RE, ''));
       if (slug && !instBySlug.has(slug)) {
         instBySlug.set(slug, item);
       }
@@ -660,6 +968,7 @@
         thumbnailUrl: c.thumbnailUrl || '',
         thumbDataUrl: (local && local.thumbDataUrl) || '',
         coverBitmap: (local && local.coverBitmap) || null,
+        isZCode: !!(c.isZCode || (local && local.isZCode) || (matchedInst && isZStoryFilename(matchedInst.name))),
         inCatalog: true,
         catalogEntry: c,
         isInstalled: !!matchedInst,
@@ -684,13 +993,14 @@
       unified.push({
         id: 'local:' + item.name,
         catalogOrder: 10000 + i,
-        title: (local && local.title) || item.name,
+        title: (local && local.title) || (isZStoryFilename(item.name) ? humanizeStoryStem(item.name) : item.name),
         author: (local && local.author) || '',
-        paragraphs: [],
+        paragraphs: (local && Array.isArray(local.paragraphs)) ? local.paragraphs : [],
         website: '',
         thumbnailUrl: '',
         thumbDataUrl: (local && local.thumbDataUrl) || '',
         coverBitmap: (local && local.coverBitmap) || null,
+        isZCode: !!((local && local.isZCode) || isZStoryFilename(item.name)),
         inCatalog: false,
         catalogEntry: null,
         isInstalled: true,
@@ -1115,15 +1425,21 @@
     const out = {
       metaProbed: false,
       mediaProbed: false,
+      isZCode: false,
       title: '',
       author: '',
+      paragraphs: [],
       fontName: '',
       coverBitmap: null,
+      thumbDataUrl: '',
     };
 
     let binPath = null;
     let mediaPath = null;
     let mediaSize = 0;
+    let zPath = null;
+    let zName = '';
+    let zSize = 0;
 
     if (installedItem.isDirectory) {
       const children = await listDir(installedItem.path, fn);
@@ -1136,11 +1452,66 @@
         } else if (low.endsWith('.media') && !mediaPath) {
           mediaPath = installedItem.path + '/' + c.name;
           mediaSize = c.size || 0;
+        } else if (isZStoryFilename(c.name) && !zPath) {
+          zPath = installedItem.path + '/' + c.name;
+          zName = c.name;
+          zSize = c.size || 0;
         }
       }
     } else if (/\.bin$/i.test(installedItem.name)) {
       binPath = installedItem.path;
       mediaPath = installedItem.path.replace(/\.bin$/i, '.media');
+    } else if (isZStoryFilename(installedItem.name)) {
+      zPath = installedItem.path;
+      zName = installedItem.name;
+      zSize = installedItem.size || 0;
+    }
+
+    // Z-code / Z-Blorb story probe
+    if (!binPath && zPath) {
+      out.isZCode = true;
+      const isBlorbExt = /\.(zblorb|zlb)$/i.test(zName);
+      if (isBlorbExt) {
+        // Blorb IFmd + cover art live past the ZCOD chunk; read whole file if within budget.
+        if (zSize === 0 || zSize <= maxMediaBytes) {
+          try {
+            const bytes = await readResponsePrefix('/download?path=' + encodeURIComponent(zPath), maxMediaBytes, fn);
+            if (bytes && bytes.length >= 64) {
+              const zm = parseZStoryMetadata(bytes, zName);
+              if (zm) {
+                out.title = zm.title;
+                out.author = zm.author;
+                out.paragraphs = zm.paragraphs || [];
+                if (zm.coverImage) {
+                  out.thumbDataUrl = bytesToBase64DataUrl(zm.coverImage.mime, zm.coverImage.bytes);
+                }
+                out.metaProbed = true;
+                out.mediaProbed = true;
+              }
+            }
+          } catch (_) {
+            if (maxMediaBytes >= MAX_PROBE_MEDIA_BYTES) {
+              out.metaProbed = true;
+              out.mediaProbed = true;
+            }
+          }
+        }
+      } else {
+        // Raw .z1-.z8 only needs the first 64 bytes!
+        out.metaProbed = true;
+        out.mediaProbed = true;
+        try {
+          const hdr = await readResponsePrefix('/download?path=' + encodeURIComponent(zPath), 64, fn);
+          if (hdr && hdr.length >= 64) {
+            const zm = parseZStoryMetadata(hdr, zName);
+            if (zm) {
+              out.title = zm.title;
+              out.author = zm.author;
+            }
+          }
+        } catch (_) {}
+      }
+      return out;
     }
 
     if (needMeta) {
@@ -1219,13 +1590,16 @@
 
     onProgress({ phase: 'done', label: 'Installed "' + pkg.title + '"', pct: 100 });
     return {
+      isZCode: !!pkg.isZCode,
       title: pkg.title,
       author: pkg.author,
+      paragraphs: pkg.paragraphs || [],
       folderName: pkg.folderName,
       destDir,
       fileCount: totalFiles,
       totalBytes: pkg.totalBytes,
       coverBitmap: pkg.coverBitmap || null,
+      thumbDataUrl: pkg.thumbDataUrl || '',
     };
   }
 
@@ -1356,6 +1730,7 @@
       '.eenk-pill { display:inline-block; font-size:0.72em; font-weight:600; padding:1px 6px; border-radius:999px; line-height:1.35; }',
       '.eenk-pill-inst { background:var(--accent-color-10, rgba(61,102,82,0.14)); color:var(--accent-color, #3d6652); }',
       '.eenk-pill-save { background:transparent; border:1px solid var(--info-color, #487690); color:var(--info-color, #487690); }',
+      '.eenk-pill-zcode { background:transparent; border:1px solid var(--border-color, #666); color:var(--muted-color, var(--label-color, #666)); }',
       '.eenk-right { display:flex; align-items:center; gap:6px; flex-shrink:0; }',
       '.eenk-chev { font-size:0.8em; color:var(--muted-color, #888); transition:transform .15s; user-select:none; padding:2px 4px; }',
       '.eenk-item.expanded .eenk-chev { transform:rotate(180deg); }',
@@ -1426,8 +1801,10 @@
         out[k] = {
           metaProbed: !!v.title,
           mediaProbed: !!v.thumbDataUrl,
+          isZCode: !!v.isZCode,
           title: typeof v.title === 'string' ? v.title : '',
           author: typeof v.author === 'string' ? v.author : '',
+          paragraphs: Array.isArray(v.paragraphs) ? v.paragraphs : [],
           fontName: typeof v.fontName === 'string' ? v.fontName : '',
           thumbDataUrl: typeof v.thumbDataUrl === 'string' ? v.thumbDataUrl : '',
           coverBitmap: null,
@@ -1448,11 +1825,18 @@
         const k = keys[i];
         const v = localMeta[k];
         if (!v || (!v.title && !v.thumbDataUrl)) continue;
+        // Avoid blowing localStorage quota with multi-hundred-KB raw Blorb JPEGs.
+        const safeThumb =
+          typeof v.thumbDataUrl === 'string' && v.thumbDataUrl.length <= 65536
+            ? v.thumbDataUrl
+            : '';
         compact[k] = {
+          isZCode: !!v.isZCode,
           title: v.title || '',
           author: v.author || '',
+          paragraphs: Array.isArray(v.paragraphs) ? v.paragraphs.slice(0, 6) : [],
           fontName: v.fontName || '',
-          thumbDataUrl: v.thumbDataUrl || '',
+          thumbDataUrl: safeThumb,
         };
       }
       localStorage.setItem(LOCAL_META_STORAGE_KEY, JSON.stringify(compact));
@@ -1482,11 +1866,12 @@
       loadingStories: 'Loading stories…',
       loadingCatalog: 'Loading official eenk catalog…',
       emptyInstalled:
-        'No stories installed yet. Switch to Catalog or drop a .eenk file above.',
-      emptyCatalog: 'Catalog unavailable right now. Drop local .eenk files above.',
+        'No stories installed yet. Switch to Catalog or drop a .eenk or Z-code file above.',
+      emptyCatalog: 'Catalog unavailable right now. Drop local .eenk or Z-code files above.',
       emptyAll: 'No stories found.',
       pillInstalled: 'Installed',
       pillSave: 'Save',
+      pillZCode: 'Z-Code',
       installing: 'Installing…',
       install: 'Install',
       reinstall: 'Reinstall',
@@ -1502,14 +1887,14 @@
       removeFailed: 'Failed to remove {name}: {err}',
       installedBanner: 'Installed "{title}" to {dir}/ ({n} files, {size})',
       installFailed: 'Install failed for "{title}": {err}',
-      dropError: 'Drop .eenk story packages or .bin (+ .media / .epdfont) files.',
+      dropError: 'Drop .eenk packages, Z-code (.z1–.z8, .zblorb), or .bin (+ .media / .epdfont) files.',
       unpacking: 'Unpacking {name}…',
       readingFiles: 'Reading selected story files…',
       installedOne: 'Installed "{title}"',
       installedMany: 'Installed {n} stories: {list}',
       installedPartial: 'Installed {ok}, failed {fail} — {list}',
-      uploadStrong: 'Upload .eenk',
-      uploadHint: ' — drop packages or .bin + sidecars here, or click to browse',
+      uploadStrong: 'Upload stories',
+      uploadHint: ' — drop .eenk, Z-code (.z1–.z8, .zblorb), or .bin + sidecars, or click to browse',
       networkError: 'network error',
     },
     fr: {
@@ -1528,15 +1913,16 @@
       tabCatalog: 'Catalogue ({n})',
       tabAll: 'Toutes ({n})',
       catalogOfflineNote:
-        'Catalogue hors ligne ({err}). Déposez des fichiers .eenk ci-dessus ou cliquez sur Actualiser en ligne.',
+        'Catalogue hors ligne ({err}). Déposez des fichiers .eenk ou Z-code ci-dessus ou cliquez sur Actualiser en ligne.',
       loadingStories: 'Chargement des histoires…',
       loadingCatalog: 'Chargement du catalogue officiel eenk…',
       emptyInstalled:
-        'Aucune histoire installée. Ouvrez Catalogue ou déposez un fichier .eenk ci-dessus.',
-      emptyCatalog: 'Catalogue indisponible pour le moment. Déposez des fichiers .eenk ci-dessus.',
+        'Aucune histoire installée. Ouvrez Catalogue ou déposez un fichier .eenk ou Z-code ci-dessus.',
+      emptyCatalog: 'Catalogue indisponible pour le moment. Déposez des fichiers .eenk ou Z-code ci-dessus.',
       emptyAll: 'Aucune histoire trouvée.',
       pillInstalled: 'Installée',
       pillSave: 'Sauvegarde',
+      pillZCode: 'Z-Code',
       installing: 'Installation…',
       install: 'Installer',
       reinstall: 'Réinstaller',
@@ -1552,14 +1938,14 @@
       removeFailed: 'Échec de la suppression de {name} : {err}',
       installedBanner: '« {title} » installée dans {dir}/ ({n} fichiers, {size})',
       installFailed: 'Échec de l\'installation de « {title} » : {err}',
-      dropError: 'Déposez des paquets .eenk ou des fichiers .bin (+ .media / .epdfont).',
+      dropError: 'Déposez des paquets .eenk, fichiers Z-code (.z1–.z8, .zblorb) ou .bin (+ .media / .epdfont).',
       unpacking: 'Extraction de {name}…',
       readingFiles: 'Lecture des fichiers sélectionnés…',
       installedOne: '« {title} » installée',
       installedMany: '{n} histoires installées : {list}',
       installedPartial: '{ok} installée(s), {fail} échec(s) — {list}',
-      uploadStrong: 'Envoyer un .eenk',
-      uploadHint: ' — déposez des paquets ou .bin + fichiers associés, ou cliquez pour parcourir',
+      uploadStrong: 'Envoyer des histoires',
+      uploadHint: ' — déposez des .eenk, Z-code (.z1–.z8, .zblorb) ou .bin + associés, ou cliquez pour parcourir',
       networkError: 'erreur réseau',
     },
   };
@@ -1649,7 +2035,7 @@
     const fileInput = el('input', {
       type: 'file',
       multiple: 'multiple',
-      accept: '.eenk,.zip,.bin,.media,.epdfont',
+      accept: '.eenk,.zip,.bin,.media,.epdfont,.z1,.z2,.z3,.z4,.z5,.z7,.z8,.zblorb,.zlb',
       style: 'display:none',
     });
 
@@ -1773,10 +2159,16 @@
         updateLocalMeta(folderName, {
           metaProbed: (existing && existing.metaProbed) || probed.metaProbed,
           mediaProbed: (existing && existing.mediaProbed) || probed.mediaProbed,
+          isZCode: (existing && existing.isZCode) || probed.isZCode,
           title: probed.title || (existing && existing.title) || '',
           author: probed.author || (existing && existing.author) || '',
+          paragraphs:
+            (probed.paragraphs && probed.paragraphs.length > 0)
+              ? probed.paragraphs
+              : (existing && existing.paragraphs) || [],
           fontName: probed.fontName || (existing && existing.fontName) || '',
           coverBitmap: probed.coverBitmap || (existing && existing.coverBitmap) || null,
+          thumbDataUrl: probed.thumbDataUrl || (existing && existing.thumbDataUrl) || '',
         });
       } catch (_) {
         updateLocalMeta(folderName, {
@@ -1929,6 +2321,9 @@
           metaBits.push(el('span', { className: 'eenk-meta-text', text: story.author }));
         } else if (inst) {
           metaBits.push(el('span', { className: 'eenk-meta-text', text: inst.path + (inst.isDirectory ? '/' : '') }));
+        }
+        if (story.isZCode) {
+          metaBits.push(el('span', { className: 'eenk-pill eenk-pill-zcode', text: t('pillZCode') }));
         }
         if (story.isInstalled && state.filter !== 'installed') {
           metaBits.push(el('span', { className: 'eenk-pill eenk-pill-inst', text: t('pillInstalled') }));
@@ -2161,7 +2556,7 @@
         const items = await listDir(STORIES_DIR);
         state.installed = items
           .filter((item) => item && item.name && !item.name.startsWith('.'))
-          .filter((item) => item.isDirectory || /\.bin$/i.test(item.name))
+          .filter((item) => item.isDirectory || /\.bin$/i.test(item.name) || isZStoryFilename(item.name))
           .sort((a, b) => a.name.localeCompare(b.name));
       } catch (_) {
         state.installed = [];
@@ -2230,13 +2625,16 @@
           api,
           onProgress: (p) => showBanner('info', p.label, p.pct),
         });
-        if (res.coverBitmap) {
+        if (res.coverBitmap || res.thumbDataUrl || res.isZCode) {
           updateLocalMeta(res.folderName, {
             metaProbed: true,
-            mediaProbed: true,
+            mediaProbed: !!(res.coverBitmap || res.thumbDataUrl),
+            isZCode: !!res.isZCode,
             title: res.title,
             author: res.author,
-            coverBitmap: res.coverBitmap,
+            paragraphs: res.paragraphs || [],
+            coverBitmap: res.coverBitmap || null,
+            thumbDataUrl: res.thumbDataUrl || '',
           });
         }
         showBanner(
@@ -2263,9 +2661,15 @@
       if (files.length === 0 || state.busy) return;
 
       const archiveFiles = files.filter((f) => /\.(eenk|zip)$/i.test(f.name));
-      const looseFiles = files.filter((f) => /\.(bin|media|epdfont)$/i.test(f.name));
+      const zCodeFiles = files.filter((f) => isZStoryFilename(f.name));
+      const inkLooseFiles = files.filter((f) => /\.(bin|media|epdfont)$/i.test(f.name));
+      const hasInkBin = inkLooseFiles.some((f) => /\.bin$/i.test(f.name));
+      const looseFiles = hasInkBin ? inkLooseFiles : [];
+      const extraFontsForZ = !hasInkBin && zCodeFiles.length === 1
+        ? inkLooseFiles.filter((f) => /\.epdfont$/i.test(f.name))
+        : [];
 
-      if (archiveFiles.length === 0 && looseFiles.length === 0) {
+      if (archiveFiles.length === 0 && zCodeFiles.length === 0 && looseFiles.length === 0) {
         showBanner('err', t('dropError'));
         return;
       }
@@ -2275,7 +2679,7 @@
 
       const succeeded = [];
       const failed = [];
-      const totalJobs = archiveFiles.length + (looseFiles.length > 0 ? 1 : 0);
+      const totalJobs = archiveFiles.length + zCodeFiles.length + (looseFiles.length > 0 ? 1 : 0);
       let jobIdx = 0;
 
       try {
@@ -2293,10 +2697,47 @@
             updateLocalMeta(res.folderName, {
               metaProbed: true,
               mediaProbed: true,
+              isZCode: !!pkg.isZCode,
               title: pkg.title,
               author: pkg.author,
+              paragraphs: pkg.paragraphs || [],
               fontName: pkg.fontName,
               coverBitmap: pkg.coverBitmap || null,
+              thumbDataUrl: pkg.thumbDataUrl || '',
+            });
+            succeeded.push(res.title);
+          } catch (err) {
+            failed.push(file.name + ': ' + err.message);
+          }
+        }
+
+        for (let i = 0; i < zCodeFiles.length; i++) {
+          jobIdx++;
+          const file = zCodeFiles[i];
+          const prefix = totalJobs > 1 ? '[' + jobIdx + '/' + totalJobs + '] ' : '';
+          try {
+            showBanner('info', prefix + t('readingFiles'), 5);
+            const loaded = [
+              { name: file.name, fullName: file.name, data: new Uint8Array(await file.arrayBuffer()) },
+            ];
+            for (let j = 0; j < extraFontsForZ.length; j++) {
+              const ff = extraFontsForZ[j];
+              loaded.push({ name: ff.name, fullName: ff.name, data: new Uint8Array(await ff.arrayBuffer()) });
+            }
+            const pkg = prepareZCodeFiles(loaded, file.name);
+            const res = await installPreparedStory(pkg, {
+              onProgress: (p) => showBanner('info', prefix + pkg.title + ': ' + p.label, p.pct),
+            });
+            updateLocalMeta(res.folderName, {
+              metaProbed: true,
+              mediaProbed: true,
+              isZCode: true,
+              title: pkg.title,
+              author: pkg.author,
+              paragraphs: pkg.paragraphs || [],
+              fontName: '',
+              coverBitmap: null,
+              thumbDataUrl: pkg.thumbDataUrl || '',
             });
             succeeded.push(res.title);
           } catch (err) {
@@ -2325,10 +2766,13 @@
             updateLocalMeta(res.folderName, {
               metaProbed: true,
               mediaProbed: true,
+              isZCode: !!pkg.isZCode,
               title: pkg.title,
               author: pkg.author,
+              paragraphs: pkg.paragraphs || [],
               fontName: pkg.fontName,
               coverBitmap: pkg.coverBitmap || null,
+              thumbDataUrl: pkg.thumbDataUrl || '',
             });
             succeeded.push(res.title);
           } catch (err) {
@@ -2444,16 +2888,20 @@
     TEMP_DL_FILENAME,
     fnv1a32,
     sanitizeSlug,
+    isZStoryFilename,
     folderNameFromTitle,
     saveFileNameForStem,
     planPackageEntry,
     parseStoryMetadata,
+    computeZCodeIfid,
+    parseZStoryMetadata,
     extractMediaCover,
     render1BitCoverToCanvas,
     formatSize,
     htmlToParagraphs,
     stripHtmlToText,
     unpackZip,
+    prepareZCodeFiles,
     prepareLooseFiles,
     prepareStoryPackage,
     resolveCorsFriendlyUrl,

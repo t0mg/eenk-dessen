@@ -656,7 +656,160 @@ async function run() {
     '« PSYPHON » installée dans /stories/psyphon/ (4 fichiers, 250.0 KB)'
   );
 
-  console.log('  PASS (all plugin.js unit, merge, ENKM thumbnail, i18n & HTTP contract tests passed)');
+  // 13. Z-code & Z-Blorb support (extensions, saves, IFmd + Fspc cover, ZIP, catalog, SD probe)
+  for (const ok of ['a.z1', 'b.z2', 'zork1.z3', 'c.z4', 'ombre.z5', 'd.z7', 'e.z8', 'Galatea.zblorb', 'f.ZLB']) {
+    assert.strictEqual(plugin.isZStoryFilename(ok), true, 'expected Z story: ' + ok);
+  }
+  for (const bad of ['arthur.z6', 'story.bin', 'game.ulx', 'readme.txt', 'foo.z9']) {
+    assert.strictEqual(plugin.isZStoryFilename(bad), false, 'expected non-Z story: ' + bad);
+  }
+  assert.strictEqual(plugin.saveFileNameForStem('zork1.z3'), 'save-zork1.sav');
+  assert.strictEqual(plugin.saveFileNameForStem('Galatea.zblorb'), 'save-Galatea.sav');
+
+  const zorkFixture = path.join(__dirname, 'fixtures', 'zork1.z3');
+  if (fs.existsSync(zorkFixture)) {
+    const zorkBytes = new Uint8Array(fs.readFileSync(zorkFixture));
+    const zmFull = plugin.parseZStoryMetadata(zorkBytes, 'zork1.z3');
+    assert.ok(zmFull && zmFull.isZCode && !zmFull.isBlorb);
+    assert.strictEqual(zmFull.zVersion, 3);
+    assert.strictEqual(zmFull.title, 'Zork1');
+    assert.strictEqual(zmFull.author, 'Z-Machine v3');
+    assert.ok(zmFull.ifid.startsWith('ZCODE-'));
+
+    // Header-only 64-byte prefix probe (matches probeInstalledStoryOnSd streaming!)
+    const zmPrefix = plugin.parseZStoryMetadata(zorkBytes.subarray(0, 64), 'zork1.z3');
+    assert.ok(zmPrefix && zmPrefix.zVersion === 3);
+
+    // Prepare loose Z-code upload & ZIP containing Z-code file
+    const zPkg = plugin.prepareLooseFiles([{ name: 'zork1.z3', data: zorkBytes }]);
+    assert.strictEqual(zPkg.isZCode, true);
+    assert.strictEqual(zPkg.folderName, 'zork1');
+    assert.deepStrictEqual(zPkg.files.map((f) => f.destFileName), ['zork1.z3']);
+
+    const zZip = buildZip([{ name: 'archive/zork1.z3', data: zorkBytes, deflate: true }]);
+    const zZipPkg = await plugin.prepareStoryPackage(zZip, 'zork1.zip');
+    assert.strictEqual(zZipPkg.isZCode, true);
+    assert.strictEqual(zZipPkg.files[0].destFileName, 'zork1.z3');
+  }
+
+  // Synthetic Z-Blorb with RIdx + ZCOD + JPEG + Fspc + IFmd
+  function buildTestBlorb() {
+    const enc = new TextEncoder();
+    const zcod = new Uint8Array(128);
+    zcod[0] = 5; // v5
+    zcod[0x03] = 3; // release 3
+    zcod[0x04] = 0x00; zcod[0x05] = 0x60; // highMem = 96
+    zcod[0x0e] = 0x00; zcod[0x0f] = 0x50; // staticMem = 80
+    zcod.set(enc.encode('040208'), 0x12);
+    zcod[0x1c] = 0x2b; zcod[0x1d] = 0xc1;
+
+    const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9]);
+    const xml = enc.encode(
+      '<?xml version="1.0"?><ifindex><story>' +
+        '<identification><ifid>ZCODE-3-040208-2BC1</ifid></identification>' +
+        '<bibliographic><title>Galatea</title><author>Emily Short</author>' +
+        '<description>An animated statue.<br/>Talk to her.</description></bibliographic>' +
+        '</story></ifindex>'
+    );
+
+    function chunk(id, payload) {
+      const pad = payload.length & 1;
+      const buf = new Uint8Array(8 + payload.length + pad);
+      buf.set(enc.encode(id), 0);
+      new DataView(buf.buffer).setUint32(4, payload.length, false);
+      buf.set(payload, 8);
+      return buf;
+    }
+
+    // Offset layout: 12 (FORM+size+IFRS) + RIdx (8+4+24=36) = 48 (ZCOD)
+    const ridxPayload = new Uint8Array(4 + 24);
+    const rv = new DataView(ridxPayload.buffer);
+    rv.setUint32(0, 2, false);
+    const zcodChunk = chunk('ZCOD', zcod);
+    const jpegChunk = chunk('JPEG', jpeg);
+    const fspcPayload = new Uint8Array(4);
+    new DataView(fspcPayload.buffer).setUint32(0, 1, false);
+    const fspcChunk = chunk('Fspc', fspcPayload);
+    const ifmdChunk = chunk('IFmd', xml);
+
+    const zcodOff = 12 + 8 + ridxPayload.length;
+    const jpegOff = zcodOff + zcodChunk.length;
+    ridxPayload.set(enc.encode('Exec'), 4);
+    rv.setUint32(8, 0, false);
+    rv.setUint32(12, zcodOff, false);
+    ridxPayload.set(enc.encode('Pict'), 16);
+    rv.setUint32(20, 1, false);
+    rv.setUint32(24, jpegOff, false);
+    const ridxChunk = chunk('RIdx', ridxPayload);
+
+    const bodyLen = 4 + ridxChunk.length + zcodChunk.length + jpegChunk.length + fspcChunk.length + ifmdChunk.length;
+    const form = new Uint8Array(8 + bodyLen);
+    form.set(enc.encode('FORM'), 0);
+    new DataView(form.buffer).setUint32(4, bodyLen, false);
+    form.set(enc.encode('IFRS'), 8);
+    let p = 12;
+    for (const c of [ridxChunk, zcodChunk, jpegChunk, fspcChunk, ifmdChunk]) {
+      form.set(c, p);
+      p += c.length;
+    }
+    return form;
+  }
+
+  const blorbBytes = buildTestBlorb();
+  const bm = plugin.parseZStoryMetadata(blorbBytes, 'Galatea.zblorb');
+  assert.ok(bm && bm.isBlorb && bm.isZCode);
+  assert.strictEqual(bm.zVersion, 5);
+  assert.strictEqual(bm.title, 'Galatea');
+  assert.strictEqual(bm.author, 'Emily Short');
+  assert.strictEqual(bm.ifid, 'ZCODE-3-040208-2BC1');
+  assert.deepStrictEqual(bm.paragraphs, ['An animated statue.', 'Talk to her.']);
+  assert.ok(bm.coverImage && bm.coverImage.mime === 'image/jpeg' && bm.coverImage.bytes.length === 8);
+
+  const blorbPkg = plugin.prepareZCodeFiles([{ name: 'Galatea.zblorb', data: blorbBytes }]);
+  assert.strictEqual(blorbPkg.folderName, 'galatea');
+  assert.ok(blorbPkg.thumbDataUrl.startsWith('data:image/jpeg;base64,'));
+
+  // Catalog Z-code entry (backwards-compatible zcode_files key) + install + merge
+  const zCatEntry = plugin.resolveCatalogEntry('galatea', {
+    title: 'Galatea',
+    author: 'Emily Short',
+    description: 'Conversation with an animated statue.',
+    zcode_files: ['https://example.org/Galatea.zblorb'],
+    action: { label: 'Requires eenk v0.2+', href: 'https://ifdb.org/viewgame?id=urxrv27t7qtu52lb' },
+  });
+  assert.strictEqual(zCatEntry.isZCode, true);
+  assert.strictEqual(zCatEntry.installType, 'files');
+  assert.deepStrictEqual(zCatEntry.fileUrls, ['https://example.org/Galatea.zblorb']);
+
+  const zUploads = [];
+  const zInstallFetch = async (url, init = {}) => {
+    if (url === 'https://example.org/Galatea.zblorb') {
+      return { ok: true, status: 200, arrayBuffer: async () => blorbBytes.buffer.slice(0) };
+    }
+    if (url === '/mkdir') return { ok: true, status: 200, text: async () => 'OK' };
+    if (url.startsWith('/upload?')) {
+      zUploads.push({ url, file: init.body.get('file').name });
+      return { ok: true, status: 200, text: async () => 'OK' };
+    }
+    throw new Error('Unexpected fetch: ' + url);
+  };
+  const zInstRes = await plugin.installCatalogEntry(zCatEntry, { fetchFn: zInstallFetch });
+  assert.strictEqual(zInstRes.isZCode, true);
+  assert.strictEqual(zInstRes.destDir, '/stories/galatea');
+  assert.deepStrictEqual(zUploads, [{ url: '/upload?path=%2Fstories%2Fgalatea&overwrite=1', file: 'Galatea.zblorb' }]);
+
+  const mergedZ = plugin.mergeStoryEntries({
+    installed: [{ name: 'galatea', isDirectory: true, size: 0 }],
+    catalog: [zCatEntry],
+    saves: [{ name: 'save-galatea.sav', isDirectory: false, size: 4096 }],
+    localMeta: {},
+  });
+  assert.strictEqual(mergedZ.length, 1);
+  assert.strictEqual(mergedZ[0].isZCode, true);
+  assert.strictEqual(mergedZ[0].isInstalled, true);
+  assert.strictEqual(mergedZ[0].saveFile.name, 'save-galatea.sav');
+
+  console.log('  PASS (all plugin.js unit, merge, ENKM thumbnail, Z-code/Blorb, i18n & HTTP contract tests passed)');
 }
 
 run().catch((err) => {

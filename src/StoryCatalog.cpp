@@ -15,6 +15,7 @@
 
 #include <eenk/EenkMeta.h>
 #include <eenk/EenkPackage.h>
+#include <eenk/EenkZBlorb.h>
 
 extern "C" {
 #include "dessen.h"
@@ -125,7 +126,10 @@ bool endsWithAsciiCI(const std::string& s, const char* suf) {
 std::string storyFolderOrStemKey(const std::string& binPath) {
   size_t lastSlash = binPath.find_last_of('/');
   std::string base = (lastSlash == std::string::npos) ? binPath : binPath.substr(lastSlash + 1);
-  if (endsWithAsciiCI(base, ".bin")) base.resize(base.size() - 4);
+  if (endsWithAsciiCI(base, ".bin") || eenk::isZStoryFilename(base.c_str())) {
+    const size_t dot = base.find_last_of('.');
+    if (dot != std::string::npos) base.resize(dot);
+  }
 
   if (lastSlash != std::string::npos && lastSlash > 0) {
     size_t prevSlash = binPath.find_last_of('/', lastSlash - 1);
@@ -182,6 +186,9 @@ void markInstalledEntries(std::vector<CatalogEntry>& catalog,
             c.thumbSize = info.entry->thumbSize;
             c.thumbW = info.entry->thumbW;
             c.thumbH = info.entry->thumbH;
+          } else if (info.entry && !info.entry->cachedThumbBmpPath.empty()) {
+            c.thumbSource = CatalogThumbSource::CachedBmp;
+            c.thumbPath = info.entry->cachedThumbBmpPath;
           }
           break;
         }
@@ -252,19 +259,19 @@ void drawCatalogTopBar(const dsn_device_info& dev, const std::string& title,
 
   dsn_set_clip(0, 0, -1, -1);
   dsn_clear();
-  neu::drawBackArrow(neu::kGutter, 8, barH);
+  dsn_fill(0, 0, w, 8 + barH + 1, DSN_BLACK);
+  neu::drawBackArrow(neu::kGutter, 8, barH, DSN_WHITE);
 
   int rightReserved = 0;
   if (!rightText.empty()) {
     const int countW = 104;
     drawTextClamped(w - neu::kGutter - countW, 8, countW, barH, rightText,
-                    DSN_FONT_SMALL, DSN_ALIGN_RIGHT, 0);
+                    DSN_FONT_SMALL, DSN_ALIGN_RIGHT, DSN_TEXT_INVERTED);
     rightReserved = countW + 8;
   }
   const int titleMaxW = std::max(60, (w - neu::kGutter - rightReserved) - (neu::kGutter + 32));
   drawTextClamped(neu::kGutter + 32, 8, titleMaxW, barH, title,
-                  DSN_FONT_BODY, DSN_ALIGN_LEFT, DSN_TEXT_BOLD);
-  dsn_line(neu::kGutter, 8 + barH, w - neu::kGutter, 8 + barH, 1, DSN_BLACK);
+                  DSN_FONT_BODY, DSN_ALIGN_LEFT, DSN_TEXT_BOLD | DSN_TEXT_INVERTED);
 }
 
 // Blocking status screen with clean neubrutalist progress box (drawn before
@@ -560,6 +567,17 @@ bool validateBinFile(const std::string& binPath) {
          eenk::StoryMetadata::parse(hdr, static_cast<size_t>(got), &meta);
 }
 
+bool validateZStoryFile(const std::string& zPath) {
+  struct Ctx { const char* path; int plen; } ctx{zPath.c_str(), static_cast<int>(zPath.size())};
+  auto readAt = +[](void* u, size_t off, uint8_t* dst, size_t len) -> size_t {
+    auto* c = static_cast<Ctx*>(u);
+    int n = dsn_fs_read_at(c->path, c->plen, static_cast<unsigned>(off), dst, static_cast<int>(len));
+    return n > 0 ? static_cast<size_t>(n) : 0;
+  };
+  eenk::ZStoryProbe probe{};
+  return eenk::probeZStoryMetadata(readAt, &ctx, 0, probe);
+}
+
 std::string errorCodeDescription(int rc) {
   switch (rc) {
     case DSN_ERR_DENIED: return i18n::tr(StrId::CAT_ERR_DENIED);
@@ -568,6 +586,98 @@ std::string errorCodeDescription(int rc) {
     case DSN_ERR_INVALID: return i18n::tr(StrId::CAT_ERR_INVALID_URL);
     default: return i18n::tr(StrId::CAT_ERR_DL_FAILED);
   }
+}
+
+InstallOutcome installZCodeStory(const dsn_device_info& dev, const CatalogEntry& entry,
+                                 std::string& outStoryPath, std::string& outError) {
+  struct ZJob {
+    std::string url;
+    std::string fileName;
+    bool isStory = false;
+  };
+  std::vector<ZJob> jobs;
+  for (const auto& url : entry.fileUrls) {
+    const std::string base = urlBasename(url);
+    if (eenk::isZStoryFilename(base.c_str())) {
+      jobs.push_back({url, base, true});
+    } else if (endsWithAsciiCI(base, ".epdfont")) {
+      jobs.push_back({url, base, false});
+    }
+  }
+  std::stable_sort(jobs.begin(), jobs.end(),
+                   [](const ZJob& a, const ZJob& b) { return a.isStory && !b.isStory; });
+  if (jobs.empty() || !jobs[0].isStory) {
+    outError = i18n::tr(StrId::CAT_ERR_MISSING_BIN);
+    return InstallOutcome::Error;
+  }
+
+  const std::string folder = entry.expectedFolder.empty()
+                                 ? eenk::folderNameFromTitle(entry.title.c_str(), entry.slug.c_str())
+                                 : entry.expectedFolder;
+  std::vector<std::string> probeEntries;
+  const bool subdirExists = listDir(("/stories/" + folder).c_str(), probeEntries);
+  const bool storiesExists = subdirExists || listDir("/stories", probeEntries);
+
+  InstallTier tier = InstallTier::StorySubdir;
+  auto pathForJob = [&](const ZJob& j) -> std::string {
+    if (tier == InstallTier::StorySubdir) return "/stories/" + folder + "/" + j.fileName;
+    const std::string dir = (tier == InstallTier::FlatStories) ? "/stories" : appDir();
+    return dir + "/" + j.fileName;
+  };
+
+  std::vector<std::string> writtenPaths;
+  auto rollbackNewFiles = [&]() {
+    if (entry.installed) return;
+    for (const auto& p : writtenPaths) {
+      dsn_fs_delete(p.c_str(), static_cast<int>(p.size()));
+    }
+  };
+
+  const int total = static_cast<int>(jobs.size());
+  for (int idx = 0; idx < total; ++idx) {
+    const auto& job = jobs[static_cast<size_t>(idx)];
+    const std::string sub =
+        i18n::format(i18n::tr(StrId::CAT_DL_FILE_FMT), job.fileName.c_str(), idx + 1, total);
+    drawStatusBoxScreen(dev, i18n::tr(StrId::CAT_TITLE), i18n::tr(StrId::CAT_INSTALLING),
+                        entry.title, sub, i18n::tr(StrId::HINT_STATUS_CANCEL));
+
+    std::string dest = pathForJob(job);
+    int rc = fetchUrlToPath(job.url, dest);
+    if (idx == 0 && rc == DSN_ERR_IO && !subdirExists) {
+      tier = storiesExists ? InstallTier::FlatStories : InstallTier::FlatAppDir;
+      dest = pathForJob(job);
+      rc = fetchUrlToPath(job.url, dest);
+      if (rc == DSN_ERR_IO && tier == InstallTier::FlatStories) {
+        tier = InstallTier::FlatAppDir;
+        dest = pathForJob(job);
+        rc = fetchUrlToPath(job.url, dest);
+      }
+    }
+
+    if (rc == DSN_ERR_CANCELLED) {
+      rollbackNewFiles();
+      return InstallOutcome::Cancelled;
+    }
+    if (rc < 0) {
+      rollbackNewFiles();
+      outError = errorCodeDescription(rc);
+      return InstallOutcome::Error;
+    }
+    writtenPaths.push_back(dest);
+    if (job.isStory) {
+      if (!validateZStoryFile(dest)) {
+        rollbackNewFiles();
+        outError = i18n::tr(StrId::CAT_ERR_INVALID_BIN);
+        return InstallOutcome::Error;
+      }
+      outStoryPath = dest;
+    }
+  }
+
+  PerfLog::logf("CATALOG_INSTALL_ZCODE slug=%s mode=%d files=%d dest=%s",
+                entry.slug.c_str(), static_cast<int>(tier), total, outStoryPath.c_str());
+  PerfLog::flush();
+  return InstallOutcome::Success;
 }
 
 InstallOutcome installLooseFilesStory(const dsn_device_info& dev, const CatalogEntry& entry,
@@ -895,6 +1005,8 @@ void runStoryDetail(const dsn_device_info& dev, CatalogEntry& entry, CatalogResu
     std::string statusLine;
     if (entry.installed) {
       statusLine = i18n::tr(StrId::CAT_STATUS_INSTALLED_SD);
+    } else if (entry.installType == CatalogInstallType::Files && entry.isZCode) {
+      statusLine = i18n::tr(StrId::CAT_STATUS_FREE_ZCODE);
     } else if (entry.installType == CatalogInstallType::Files) {
       statusLine = i18n::format(i18n::tr(StrId::CAT_STATUS_FREE_FILES_FMT),
                                 static_cast<unsigned>(entry.fileUrls.size()));
@@ -956,11 +1068,20 @@ void runStoryDetail(const dsn_device_info& dev, CatalogEntry& entry, CatalogResu
   };
 
   auto triggerInstall = [&]() {
+    if (entry.isZCode && !dev.has_touch) {
+      runNoticeScreen(dev, i18n::tr(StrId::CAT_TITLE),
+                      i18n::tr(StrId::Z_TOUCH_REQUIRED_TITLE),
+                      entry.title, i18n::tr(StrId::Z_TOUCH_REQUIRED_MSG),
+                      /*offerRetry=*/false);
+      draw();
+      return;
+    }
     std::string binPath;
     std::string errMsg;
     InstallOutcome outcome = InstallOutcome::Error;
     if (entry.installType == CatalogInstallType::Files) {
-      outcome = installLooseFilesStory(dev, entry, binPath, errMsg);
+      outcome = entry.isZCode ? installZCodeStory(dev, entry, binPath, errMsg)
+                              : installLooseFilesStory(dev, entry, binPath, errMsg);
     } else if (entry.installType == CatalogInstallType::EenkPackage) {
       outcome = installEenkPackageStory(dev, entry, binPath, errMsg);
     }
@@ -1200,7 +1321,9 @@ CatalogResult runStoryCatalog(const dsn_device_info& dev,
                         DSN_FONT_SMALL, DSN_ALIGN_CENTER, DSN_TEXT_BOLD | DSN_TEXT_INVERTED);
       } else {
         std::string status;
-        if (e.installType == CatalogInstallType::Files) {
+        if (e.installType == CatalogInstallType::Files && e.isZCode) {
+          status = i18n::tr(StrId::CAT_CARD_INSTALL_ZCODE);
+        } else if (e.installType == CatalogInstallType::Files) {
           status = i18n::format(i18n::tr(StrId::CAT_CARD_INSTALL_FILES_FMT),
                                 static_cast<unsigned>(e.fileUrls.size()));
         } else if (e.installType == CatalogInstallType::EenkPackage) {

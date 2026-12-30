@@ -33,6 +33,11 @@ This document covers the architecture, hardware requirements, build system, test
 - Runs [`EenkCore`](https://github.com/t0mg/eenk) and [`inkcpp`](https://github.com/t0mg/inkcpp) (`-DINKCPP_NO_STD -DINKCPP_NO_RTTI -DINKCPP_NO_EXCEPTIONS`) inside the `dessen` RV32IM sandbox using a freestanding C++ runtime (`src/runtime/crt0.S`, `app.ld`, `syscalls.cpp`).
 - Two-step choice reveal ensures long turns always open at line 1 and wait for the reader to page to the end of the narrative before revealing choices.
 
+### Z-Machine Runtime (`EenkZCore` + `src/ZStoryPlayer.cpp`)
+
+- Runs [`EenkZCore`](https://github.com/t0mg/eenk) (`EenkZMachine`, `EenkZBlorb`, `EenkZQuetzal`, `EenkZLexicon`, `EenkZSession`) for Z-machine v1–v5, v7–v8, and Z-Blorb (`.zblorb`/`.zlb`) parser stories on touch-capable PSRAM devices (buttons-only boards show a clean touch-required modal).
+- Features an e-ink touch control deck (`MOVE` 3×3 compass, `ACT`, `WORDS`, `HIST`), tappable dictionary words in narrative prose, grammar-aware Smart Strip pills, automatic story-language detection (EN/FR/DE/ES/IT), streaming Blorb `IFmd` metadata + cached 1-bit `Fspc` covers, and per-turn Quetzal 1.4 saves with auto-undo.
+
 ### Custom `.epdfont` & CrossPoint `.cpfont` Rich-Text Blitter (`src/EpdFontBlitter.cpp`)
 
 - Resolves per-story `.epdfont` families (`regular`, `-bold`, `-italic`, `-bolditalic`) from the story directory, `/fonts/`, or `<appDir>/fonts/`.
@@ -116,8 +121,8 @@ make size
 
 | Build Target | `APP_MEM` | Binary Size | Purpose |
 |---|---|---|---|
-| `make` (default) | 1 MiB (`1048576`) | ~350 KB (pure RV32IM) | Matches `dessen`'s desktop runner (`host/Session.cpp`) |
-| `make device` | 4 MiB (`4194304`) | ~350 KB + 332 KB bundled fonts + 89 KB `plugin.js` | Matches CrossPoint's `BOARD_HAS_PSRAM` cap (`DessenAppActivity.h`) |
+| `make` (default) | 1 MiB (`1048576`) | ~466 KB (pure RV32IM, `-msave-restore`) | Matches `dessen`'s desktop runner (`host/Session.cpp`) |
+| `make device` | 4 MiB (`4194304`) | ~466 KB + 332 KB bundled fonts + 106 KB `plugin.js` | Matches CrossPoint's `BOARD_HAS_PSRAM` cap (`DessenAppActivity.h`) |
 
 ### Golden Screenshots
 

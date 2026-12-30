@@ -337,7 +337,6 @@ void StoryPlayer::showLoadingScreen(const dsn_device_info& dev, const std::strin
                                     bool isResume) {
   const int w = dev.width;
   const int h = dev.height;
-  const int bodyH = dsn_line_height(DSN_FONT_BODY);
   const int smallH = dsn_line_height(DSN_FONT_SMALL);
 
   dsn_set_clip(0, 0, -1, -1);
@@ -366,25 +365,8 @@ void StoryPlayer::showLoadingScreen(const dsn_device_info& dev, const std::strin
   }
 
   const std::string title = probeStoryTitle(storyBinPath);
-  constexpr int kBorder = 4;
-  constexpr int kShadow = 8;
-  const int cardW = std::min(w - kMarginX * 2 - kShadow, 380);
-  const int hdrH = bodyH + 24;
-  const int botH = smallH + 28;
-  const int cardH = hdrH + botH + kBorder;
-  const int cardX = (w - cardW - kShadow) / 2;
-  const int cardY = (h - cardH - kShadow) / 2;
-
-  // Neubrutalist modal matching eenk goldens: solid black header band with white
-  // title, and black text on white content area below.
-  neu::drawBox(cardX, cardY, cardW, cardH, kBorder, kShadow);
-  dsn_fill(cardX, cardY, cardW, hdrH, DSN_BLACK);
-  drawTextClamped(cardX + 16, cardY, cardW - 32, hdrH, title,
-                  DSN_FONT_BODY, DSN_ALIGN_CENTER, DSN_TEXT_BOLD | DSN_TEXT_INVERTED);
-  drawTextClamped(cardX + 16, cardY + hdrH, cardW - 32, botH,
-                  i18n::tr(isResume ? StrId::STORY_RESUMING : StrId::STORY_LOADING),
-                  DSN_FONT_SMALL, DSN_ALIGN_CENTER, 0);
-  dsn_refresh();
+  neu::drawLoadingCard(dev, title,
+                       i18n::tr(isResume ? StrId::STORY_RESUMING : StrId::STORY_LOADING));
 }
 
 void StoryPlayer::loadStoryFont() {
@@ -971,26 +953,18 @@ void StoryPlayer::rebuildLayout(const dsn_device_info& dev) {
 void StoryPlayer::drawTopBar(const dsn_device_info& dev, int barH) const {
   const int w = dev.width;
   const int barY = 8;
-  const int arrowMidY = barY + barH / 2;
 
-  // Back arrow (top-left) — matches dessen screen standard
-  neu::drawBackArrow(kMarginX, barY, barH);
+  // Always-black eenk top bar matching Library, ZStoryPlayer, and menu status bar.
+  dsn_fill(0, 0, w, barY + barH + 1, DSN_BLACK);
+  neu::drawBackArrow(kMarginX, barY, barH, DSN_WHITE);
 
   // Story title
   const std::string title = _meta.title[0] ? std::string(_meta.title) : std::string("eenk");
   drawTextClamped(kMarginX + 32, barY, w - kMarginX * 2 - 84, barH, title,
-                  DSN_FONT_BODY, DSN_ALIGN_LEFT, DSN_TEXT_BOLD);
+                  DSN_FONT_BODY, DSN_ALIGN_LEFT, DSN_TEXT_BOLD | DSN_TEXT_INVERTED);
 
-  // Menu button (top-right: three horizontal bars)
-  const int menuW = 44;
-  const int menuX = w - kMarginX - menuW;
-  for (int i = -1; i <= 1; ++i) {
-    const int ly = arrowMidY + i * 7;
-    dsn_line(menuX + 12, ly, menuX + 32, ly, 2, DSN_BLACK);
-  }
-
-  // Solid 1px black rule under bar (avoids odd-row disappearance of 1px light gray).
-  dsn_line(kMarginX, barY + barH, w - kMarginX, barY + barH, 1, DSN_BLACK);
+  // Menu button (top-right: three white horizontal bars)
+  neu::drawMenuIcon(w - kMarginX - 22, barY, barH, DSN_WHITE);
 }
 
 void StoryPlayer::drawChoicePill(const dsn_device_info& dev, size_t idx, int cy,
@@ -1506,118 +1480,6 @@ bool StoryPlayer::restoreCheckpointByIndex(const dsn_device_info& dev, size_t cp
   return true;
 }
 
-bool StoryPlayer::runConfirmDialog(const dsn_device_info& dev, const char* title,
-                                   const std::string& message, const char* confirmLabel,
-                                   neu::ModalBounds& bounds) const {
-  const int w = dev.width;
-  const int bodyH = dsn_line_height(DSN_FONT_BODY);
-  const int baseW = std::min(w - kMarginX * 2 - neu::kModalShadow, 400);
-  const int wrapW = std::max(baseW, bounds.minW) - neu::kModalBorder * 2 - 32;
-  const int lineStep = bodyH + 4;
-
-  // Wrap message lines (preserving blank-line paragraph breaks).
-  std::vector<std::string> msgLines;
-  size_t pos = 0;
-  while (pos <= message.size()) {
-    size_t nl = message.find('\n', pos);
-    std::string para = (nl == std::string::npos) ? message.substr(pos)
-                                                 : message.substr(pos, nl - pos);
-    if (para.empty()) {
-      msgLines.emplace_back();
-    } else {
-      std::vector<std::vector<eenk::StyledRun>> wrapped;
-      wrapNativeText(para, wrapW, wrapped);
-      for (const auto& lr : wrapped) {
-        std::string plain;
-        for (const auto& r : lr) plain += r.text;
-        msgLines.push_back(std::move(plain));
-      }
-    }
-    if (nl == std::string::npos) break;
-    pos = nl + 1;
-  }
-
-  int msgH = 0;
-  for (const auto& ml : msgLines) {
-    msgH += ml.empty() ? (bodyH / 2) : lineStep;
-  }
-  const int btnH = std::max(50, bodyH + 20);
-  const int contentH = 18 + msgH + 22 + btnH + 16;
-
-  int sel = 0;  // Default to Cancel (safe)
-  neu::ModalRect modal{};
-  RectHit cancelRect{0, 0, 0, 0};
-  RectHit confirmRect{0, 0, 0, 0};
-
-  auto drawDlg = [&]() {
-    modal = neu::drawCenteredModalFrame(dev, baseW, contentH, bounds,
-                                        title ? title : i18n::tr(StrId::BTN_CONFIRM));
-    const int innerPadW = modal.innerW - 32;
-    const int btnGap = 12;
-    const int btnW = (innerPadW - btnGap) / 2;
-    const int btnY = modal.y + modal.h - neu::kModalBorder - 16 - btnH;
-    cancelRect = {modal.innerX + 16, btnY, btnW, btnH};
-    confirmRect = {modal.innerX + 16 + btnW + btnGap, btnY, btnW, btnH};
-
-    const int msgAreaH = std::max(0, (btnY - 12) - (modal.innerY + 12));
-    int ty = modal.innerY + 12 + std::max(0, (msgAreaH - msgH) / 2);
-    for (const auto& ml : msgLines) {
-      if (ty + bodyH > btnY - 8) break;
-      if (ml.empty()) {
-        ty += bodyH / 2;
-      } else {
-        drawTextClamped(modal.innerX + 16, ty, innerPadW, bodyH, ml,
-                        DSN_FONT_BODY, DSN_ALIGN_CENTER, 0);
-        ty += lineStep;
-      }
-    }
-
-    auto drawBtn = [&](const RectHit& r, const char* label, bool isSel) {
-      if (isSel) {
-        dsn_fill(r.x, r.y, r.w, r.h, DSN_BLACK);
-      } else {
-        neu::drawBox(r.x, r.y, r.w, r.h, /*borderW=*/2, /*shadowOff=*/0);
-      }
-      drawTextClamped(r.x + 8, r.y, r.w - 16, r.h, label,
-                      DSN_FONT_BODY, DSN_ALIGN_CENTER,
-                      DSN_TEXT_BOLD | (isSel ? DSN_TEXT_INVERTED : 0));
-    };
-
-    drawBtn(cancelRect, i18n::tr(StrId::BTN_CANCEL), sel == 0);
-    drawBtn(confirmRect, confirmLabel ? confirmLabel : i18n::tr(StrId::BTN_CONFIRM), sel == 1);
-
-    const char* hints = i18n::tr(StrId::HINT_CONFIRM);
-    dsn_button_hints(hints, static_cast<int>(std::strlen(hints)));
-    dsn_refresh();
-  };
-
-  drawDlg();
-  for (;;) {
-    const unsigned ev = dsn_wait_event();
-    const unsigned type = DSN_EV_TYPE(ev);
-    if (type == DSN_EV_BACK) return false;
-    if (type == DSN_EV_PREV && sel != 0) {
-      sel = 0;
-      drawDlg();
-    } else if (type == DSN_EV_NEXT && sel != 1) {
-      sel = 1;
-      drawDlg();
-    } else if (type == DSN_EV_CONFIRM) {
-      return sel == 1;
-    } else if (type == DSN_EV_TAP) {
-      const int tx = static_cast<int>(DSN_EV_X(ev));
-      const int ty = static_cast<int>(DSN_EV_Y(ev));
-      if (!modal.contains(tx, ty)) return false;
-      if (hitContains(tx, ty, cancelRect.x, cancelRect.y, cancelRect.w, cancelRect.h)) {
-        return false;
-      }
-      if (hitContains(tx, ty, confirmRect.x, confirmRect.y, confirmRect.w, confirmRect.h)) {
-        return true;
-      }
-    }
-  }
-}
-
 bool StoryPlayer::runChapterPicker(const dsn_device_info& dev, neu::ModalBounds& bounds) {
   std::vector<std::pair<size_t, std::string>> items;
   _saveStore.namedCheckpoints(items);
@@ -1761,8 +1623,8 @@ bool StoryPlayer::runChapterPicker(const dsn_device_info& dev, neu::ModalBounds&
       const auto& chosenItem = items[static_cast<size_t>(pick)];
       const std::string msg =
           i18n::format(i18n::tr(StrId::CONFIRM_REWIND_TO_FMT), chosenItem.second.c_str());
-      if (!runConfirmDialog(dev, i18n::tr(StrId::CONFIRM_REWIND_TITLE), msg,
-                            i18n::tr(StrId::BTN_REWIND), bounds)) {
+      if (!neu::runConfirmDialog(dev, i18n::tr(StrId::CONFIRM_REWIND_TITLE), msg,
+                                 i18n::tr(StrId::BTN_REWIND), bounds)) {
         drawPicker();
         continue;
       }
@@ -1880,7 +1742,7 @@ bool StoryPlayer::runStoryMenu(const dsn_device_info& dev) {
           return false;
 
         case MenuAction::RewindLast: {
-          if (runConfirmDialog(
+          if (neu::runConfirmDialog(
                   dev, i18n::tr(StrId::CONFIRM_REWIND_TITLE),
                   i18n::tr(StrId::CONFIRM_REWIND_LAST_MSG),
                   i18n::tr(StrId::BTN_REWIND), bounds)) {
@@ -1913,7 +1775,7 @@ bool StoryPlayer::runStoryMenu(const dsn_device_info& dev) {
           break;
 
         case MenuAction::Restart:
-          if (runConfirmDialog(
+          if (neu::runConfirmDialog(
                   dev, i18n::tr(StrId::CONFIRM_RESTART_TITLE),
                   i18n::tr(StrId::CONFIRM_RESTART_MSG),
                   i18n::tr(StrId::BTN_RESTART), bounds)) {
