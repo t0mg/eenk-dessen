@@ -1046,8 +1046,9 @@ void StoryPlayer::rebuildLayout(const dsn_device_info& dev) {
     _wrappedHistory.pop_front();
   }
 
-  // Pass 2.5: resolve active inline <a>...</a> links for current-turn paragraphs.
-  _paraLinkChoices.assign(_history.size(), {});
+  // Pass 2.5: lazily resolve active inline <a>...</a> links for current-turn paragraphs
+  // (zero heap allocations when no current-turn paragraph contains <a> links).
+  _paraLinkChoices.clear();
   if (!_choices.empty() && !_storyEnded) {
     std::vector<std::string> normChoices;
     for (size_t pi = 0; pi < _history.size(); ++pi) {
@@ -1061,6 +1062,9 @@ void StoryPlayer::rebuildLayout(const dsn_device_info& dev) {
         }
       }
       if (!hasLinks) continue;
+      if (_paraLinkChoices.empty()) {
+        _paraLinkChoices.resize(_history.size());
+      }
       if (normChoices.empty()) {
         normChoices.reserve(_choices.size());
         for (const auto& ch : _choices) {
